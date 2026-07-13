@@ -4,11 +4,12 @@
 //! children + progress callback. v0.2 will swap in direct NTFS MFT read on
 //! Windows for sub-3s C: drive scans.
 
-use jwalk::WalkDir as JWalk;
+use jwalk::WalkDirGeneric;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -60,7 +61,8 @@ struct DirAcc {
     file_count: u64,
     ext_bytes: HashMap<String, u64>,
     ext_count: HashMap<String, u64>,
-    files: Vec<(String, u64)>, // (file name, size) — only kept on the immediate parent
+    files: BinaryHeap<Reverse<(u64, String)>>,
+    children: Vec<PathBuf>,
 }
 
 pub struct ScanOptions {
@@ -68,6 +70,7 @@ pub struct ScanOptions {
     pub max_depth: Option<usize>,
     /// How many files to keep per directory in the returned tree. None = all (memory hog on large dirs).
     pub keep_files_per_dir: Option<usize>,
+    pub cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ScanOptions {
@@ -76,6 +79,7 @@ impl Default for ScanOptions {
             follow_symlinks: false,
             max_depth: None,
             keep_files_per_dir: Some(500),
+            cancelled: None,
         }
     }
 }
@@ -95,13 +99,16 @@ pub struct ScanStats {
     pub mode: String, // "mft" | "walkdir"
     pub mft_attempted: bool,
     pub mft_succeeded: bool,
-    pub mft_ms: u64,  // total time spent in the MFT branch (success or fallback)
-    pub walk_ms: u64, // jwalk consume loop (only set in walkdir mode)
-    pub build_tree_ms: u64, // build_tree recursion + 2nd read_dir pass
+    pub mft_ms: u64, // total time spent in the MFT branch (success or fallback)
+    pub fallback_reason: Option<String>,
+    pub walk_ms: u64,       // jwalk consume loop (only set in walkdir mode)
+    pub build_tree_ms: u64, // one post-order rollup over relationships captured by jwalk
     pub total_ms: u64,
     pub files_seen: u64,
     pub bytes_seen: u64,
     pub dirs_in_acc: u64, // accs.len() — proxy for memory pressure (walkdir mode only)
+    pub files_retained: u64,
+    pub metadata_prefetched: u64,
 }
 
 pub fn scan<P: AsRef<Path>>(root: P) -> anyhow::Result<Node> {
@@ -130,6 +137,13 @@ where
     let root = root.as_ref().to_path_buf();
     let total_t0 = Instant::now();
     let mut stats = ScanStats::default();
+    if opts
+        .cancelled
+        .as_ref()
+        .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+    {
+        anyhow::bail!("scan cancelled");
+    }
     tracing::info!("scan: start root={:?}", root);
 
     // Try the MFT fast path on Windows when the root is on an NTFS volume.
@@ -186,6 +200,7 @@ where
                 }
                 Err(e) => {
                     stats.mft_ms = mft_t0.elapsed().as_millis() as u64;
+                    stats.fallback_reason = Some(format!("{e:#}"));
                     tracing::warn!(
                         "MFT scan failed after {} ms, falling back to walkdir: {e:#}",
                         stats.mft_ms
@@ -200,8 +215,9 @@ where
     let bytes_seen = Arc::new(AtomicU64::new(0));
     let last_emit = Arc::new(AtomicU64::new(0));
 
-    // Phase 1: parallel walk, collect (path, size) pairs for every file.
-    let mut walker = JWalk::new(&root)
+    // Phase 1: parallel walk. Each file updates only its direct parent; the
+    // post-order build phase rolls directory totals up once.
+    let mut walker = WalkDirGeneric::<((), Option<u64>)>::new(&root)
         .skip_hidden(false)
         .follow_links(opts.follow_symlinks)
         .parallelism(jwalk::Parallelism::RayonDefaultPool {
@@ -215,20 +231,47 @@ where
                 }
                 !is_pruned_system_dir(&entry.file_name)
             });
+            for entry in children.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
+                if entry.file_type.is_file() {
+                    entry.client_state = Some(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
+                }
+            }
         });
     if let Some(d) = opts.max_depth {
         walker = walker.max_depth(d);
     }
 
     let mut accs: HashMap<PathBuf, DirAcc> = HashMap::new();
+    accs.entry(root.clone()).or_default();
+    let mut metadata_prefetched = 0_u64;
     let walk_t0 = Instant::now();
 
     for entry in walker.into_iter().flatten() {
+        if opts
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+        {
+            anyhow::bail!("scan cancelled");
+        }
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            accs.entry(path.clone()).or_default();
+            if path != root {
+                if let Some(parent) = path.parent() {
+                    accs.entry(parent.to_path_buf())
+                        .or_default()
+                        .children
+                        .push(path);
+                }
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path();
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = entry.client_state.unwrap_or(0);
+        metadata_prefetched += 1;
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -238,22 +281,24 @@ where
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        // attribute to immediate parent (with files list) and walk upward (totals only)
+        // Attribute once to the immediate parent. Ancestors are calculated in
+        // the post-order snapshot build below.
         if let Some(parent) = path.parent() {
             let acc = accs.entry(parent.to_path_buf()).or_default();
-            acc.files.push((file_name, size));
-        }
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            let acc = accs.entry(dir.to_path_buf()).or_default();
             acc.size += size;
             acc.file_count += 1;
             *acc.ext_bytes.entry(ext.clone()).or_insert(0) += size;
             *acc.ext_count.entry(ext.clone()).or_insert(0) += 1;
-            if dir == root || !dir.starts_with(&root) {
-                break;
+            match opts.keep_files_per_dir {
+                Some(0) => {}
+                Some(limit) => {
+                    acc.files.push(Reverse((size, file_name)));
+                    if acc.files.len() > limit {
+                        acc.files.pop();
+                    }
+                }
+                None => acc.files.push(Reverse((size, file_name))),
             }
-            cur = dir.parent();
         }
 
         let total_files = files_seen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -273,6 +318,8 @@ where
     stats.files_seen = files_seen.load(Ordering::Relaxed);
     stats.bytes_seen = bytes_seen.load(Ordering::Relaxed);
     stats.dirs_in_acc = accs.len() as u64;
+    stats.files_retained = accs.values().map(|acc| acc.files.len() as u64).sum();
+    stats.metadata_prefetched = metadata_prefetched;
     tracing::info!(
         "scan: walk done walk_ms={} files={} bytes={} dirs_in_acc={}",
         stats.walk_ms,
@@ -288,7 +335,7 @@ where
     });
 
     let build_t0 = Instant::now();
-    let tree = build_tree(&root, &accs, opts.keep_files_per_dir);
+    let tree = build_tree(&root, &mut accs).node;
     stats.build_tree_ms = build_t0.elapsed().as_millis() as u64;
     stats.total_ms = total_t0.elapsed().as_millis() as u64;
     tracing::info!(
@@ -301,80 +348,82 @@ where
     Ok((tree, stats))
 }
 
-fn build_tree(dir: &Path, accs: &HashMap<PathBuf, DirAcc>, keep_files: Option<usize>) -> Node {
-    let acc = accs.get(dir);
-    let size = acc.map(|a| a.size).unwrap_or(0);
-    let file_count = acc.map(|a| a.file_count).unwrap_or(0);
-    let top_extensions = acc
-        .map(|a| {
-            let mut v: Vec<_> = a
-                .ext_bytes
-                .iter()
-                .map(|(k, &b)| ExtShare {
-                    ext: k.clone(),
-                    bytes: b,
-                    count: a.ext_count.get(k).copied().unwrap_or(0),
-                })
-                .collect();
-            v.sort_by_key(|e| std::cmp::Reverse(e.bytes));
-            v.truncate(8);
-            v
+struct BuiltNode {
+    node: Node,
+    ext_bytes: HashMap<String, u64>,
+    ext_count: HashMap<String, u64>,
+}
+
+fn build_tree(dir: &Path, accs: &mut HashMap<PathBuf, DirAcc>) -> BuiltNode {
+    let mut acc = accs.remove(dir).unwrap_or_default();
+    acc.children.sort();
+    acc.children.dedup();
+    let mut children: Vec<Node> = Vec::with_capacity(acc.children.len() + acc.files.len());
+
+    for child_path in acc.children {
+        let child = build_tree(&child_path, accs);
+        acc.size = acc.size.saturating_add(child.node.size);
+        acc.file_count = acc.file_count.saturating_add(child.node.file_count);
+        for (ext, bytes) in child.ext_bytes {
+            *acc.ext_bytes.entry(ext).or_insert(0) += bytes;
+        }
+        for (ext, count) in child.ext_count {
+            *acc.ext_count.entry(ext).or_insert(0) += count;
+        }
+        children.push(child.node);
+    }
+
+    let mut files: Vec<(u64, String)> = acc
+        .files
+        .into_iter()
+        .map(|Reverse((size, name))| (size, name))
+        .collect();
+    files.sort_by_key(|(size, _)| Reverse(*size));
+    for (size, name) in files {
+        children.push(Node {
+            name: name.clone(),
+            path: dir.join(name).to_string_lossy().to_string(),
+            is_dir: false,
+            size,
+            file_count: 1,
+            children: Vec::new(),
+            scaffold_id: None,
+            top_extensions: Vec::new(),
+        });
+    }
+
+    children.sort_by_key(|child| Reverse(child.size));
+
+    let mut top_extensions: Vec<ExtShare> = acc
+        .ext_bytes
+        .iter()
+        .map(|(ext, bytes)| ExtShare {
+            ext: ext.clone(),
+            bytes: *bytes,
+            count: acc.ext_count.get(ext).copied().unwrap_or(0),
         })
-        .unwrap_or_default();
+        .collect();
+    top_extensions.sort_by_key(|ext| Reverse(ext.bytes));
+    top_extensions.truncate(8);
 
     let name = dir
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| dir.to_string_lossy().to_string());
 
-    let mut children: Vec<Node> = Vec::new();
-
-    // Subdirectories — recurse. build_tree 用 std::fs::read_dir 重新枚举子目录
-    // （不复用 jwalk 的输出），所以 prune 必须在这里再做一次——否则即便 jwalk
-    // 跳过了 $Recycle.Bin，build_tree 仍会把它列为 dir 节点放进 Node tree，
-    // 前端 fallbackByNameContains 仍会把回收站里的伪 root 当成 app 数据。
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                if is_pruned_system_dir(&entry.file_name()) {
-                    continue;
-                }
-                children.push(build_tree(&entry.path(), accs, keep_files));
-            }
-        }
-    }
-
-    // Files — pull the largest from this dir's acc and emit as leaf nodes.
-    if let Some(a) = acc {
-        let mut files = a.files.clone();
-        files.sort_by_key(|f| std::cmp::Reverse(f.1));
-        let limit = keep_files.unwrap_or(usize::MAX);
-        for (fname, fsize) in files.into_iter().take(limit) {
-            let fpath = dir.join(&fname);
-            children.push(Node {
-                name: fname,
-                path: fpath.to_string_lossy().to_string(),
-                is_dir: false,
-                size: fsize,
-                file_count: 1,
-                children: Vec::new(),
-                scaffold_id: None,
-                top_extensions: Vec::new(),
-            });
-        }
-    }
-
-    children.sort_by_key(|c| std::cmp::Reverse(c.size));
-
-    Node {
-        name,
-        path: dir.to_string_lossy().to_string(),
-        is_dir: true,
-        size,
-        file_count,
-        children,
-        scaffold_id: None,
-        top_extensions,
+    BuiltNode {
+        node: Node {
+            name,
+            path: dir.to_string_lossy().to_string(),
+            is_dir: true,
+            size: acc.size,
+            file_count: acc.file_count,
+            children,
+            scaffold_id: None,
+            top_extensions,
+        },
+        ext_bytes: acc.ext_bytes,
+        ext_count: acc.ext_count,
     }
 }
 
@@ -418,6 +467,7 @@ pub fn sample_paths<P: AsRef<Path>>(root: P, n: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn scans_temp_dir() {
@@ -473,6 +523,87 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn compatibility_scan_can_be_cancelled() {
+        let dir = tempdir_path();
+        fs::write(dir.join("file.txt"), b"data").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+
+        let error = scan_with_stats(
+            &dir,
+            ScanOptions {
+                cancelled: Some(cancelled),
+                ..ScanOptions::default()
+            },
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("cancelled"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compatibility_scan_builds_from_the_walk_snapshot() {
+        let dir = tempdir_path();
+        let child = dir.join("a");
+        let moved = dir.with_extension("moved");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("file.txt"), b"data").unwrap();
+        let renamed = AtomicBool::new(false);
+
+        let (node, _) = scan_with_stats(
+            compatibility_path(&dir),
+            ScanOptions::default(),
+            |progress| {
+                if progress.current_path == "done" && !renamed.swap(true, Ordering::SeqCst) {
+                    fs::rename(&child, &moved).unwrap();
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(node.children.iter().any(|item| item.name == "a"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&moved);
+    }
+
+    #[test]
+    fn compatibility_scan_retains_only_top_k_files() {
+        let dir = tempdir_path();
+        for size in 1..=5 {
+            fs::write(dir.join(format!("{size}.bin")), vec![0; size]).unwrap();
+        }
+
+        let (node, stats) = scan_with_stats(
+            compatibility_path(&dir),
+            ScanOptions {
+                keep_files_per_dir: Some(2),
+                ..ScanOptions::default()
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let files: Vec<&Node> = node.children.iter().filter(|item| !item.is_dir).collect();
+        assert_eq!(stats.metadata_prefetched, stats.files_seen);
+        assert_eq!(stats.files_retained, 2);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].size, 5);
+        assert_eq!(files[1].size, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_stats_serializes_fallback_reason() {
+        let stats = ScanStats {
+            fallback_reason: Some("access denied".into()),
+            ..ScanStats::default()
+        };
+
+        assert_eq!(stats.fallback_reason.as_deref(), Some("access denied"));
+    }
+
     fn tempdir_path() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "pinkbin-test-{}",
@@ -483,5 +614,15 @@ mod tests {
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[cfg(windows)]
+    fn compatibility_path(path: &Path) -> PathBuf {
+        PathBuf::from(format!(r"\\?\{}", path.display()))
+    }
+
+    #[cfg(not(windows))]
+    fn compatibility_path(path: &Path) -> PathBuf {
+        path.to_path_buf()
     }
 }

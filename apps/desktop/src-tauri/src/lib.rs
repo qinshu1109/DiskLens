@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use include_dir::{include_dir, Dir};
@@ -29,8 +30,24 @@ struct ScanProgressEvent {
 struct AppState {
     scaffolds: Mutex<Vec<Scaffold>>,
     advisor: Mutex<Option<Provider>>,
+    scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
     quarantine_root: PathBuf,
     undo_log: PathBuf,
+}
+
+fn request_scan_cancel(slot: &Mutex<Option<Arc<AtomicBool>>>) -> bool {
+    let active = slot.lock().unwrap();
+    if let Some(token) = active.as_ref() {
+        token.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>) -> bool {
+    request_scan_cancel(&state.scan_cancel)
 }
 
 #[tauri::command]
@@ -43,6 +60,14 @@ async fn scan_path(
     let app_for_progress = app.clone();
     let app_for_stats = app.clone();
     let cmd_t0 = std::time::Instant::now();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = state.scan_cancel.lock().unwrap();
+        if let Some(previous) = active.replace(cancelled.clone()) {
+            previous.store(true, Ordering::SeqCst);
+        }
+    }
+    let cancelled_for_scan = cancelled.clone();
 
     // Compile scaffolds outside spawn_blocking so we don't carry the AppState
     // Mutex across thread boundaries. The compiled form is `Send` and used by
@@ -50,16 +75,23 @@ async fn scan_path(
     let compiled = compile_all(&state.scaffolds.lock().unwrap().clone());
 
     let result = tokio::task::spawn_blocking(move || {
-        let scan_result = scan_with_stats(p, ScanOptions::default(), |progress| {
-            let _ = app_for_progress.emit(
-                "scan-progress",
-                ScanProgressEvent {
-                    files_seen: progress.files_seen,
-                    bytes_seen: progress.bytes_seen,
-                    current_path: progress.current_path.clone(),
-                },
-            );
-        });
+        let scan_result = scan_with_stats(
+            p,
+            ScanOptions {
+                cancelled: Some(cancelled_for_scan),
+                ..ScanOptions::default()
+            },
+            |progress| {
+                let _ = app_for_progress.emit(
+                    "scan-progress",
+                    ScanProgressEvent {
+                        files_seen: progress.files_seen,
+                        bytes_seen: progress.bytes_seen,
+                        current_path: progress.current_path.clone(),
+                    },
+                );
+            },
+        );
         // After the scan returns, walk the tree once to fill scaffold_id and
         // apply the depth-based breadth caps that the frontend's tagScaffolds
         // used to apply. Doing both here in one pass with pre-compiled
@@ -72,6 +104,16 @@ async fn scan_path(
     })
     .await
     .map_err(|e| e.to_string())?;
+
+    {
+        let mut active = state.scan_cancel.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &cancelled))
+        {
+            *active = None;
+        }
+    }
 
     match result {
         Ok((node, stats, tag_ms)) => {
@@ -145,6 +187,7 @@ struct ScanStatsEvent {
     mft_attempted: bool,
     mft_succeeded: bool,
     mft_ms: u64,
+    fallback_reason: Option<String>,
     walk_ms: u64,
     build_tree_ms: u64,
     /// Time inside `scan_with_stats` (mft_ms + walk_ms + build_tree_ms + overhead).
@@ -156,6 +199,7 @@ struct ScanStatsEvent {
     files_seen: u64,
     bytes_seen: u64,
     dirs_in_acc: u64,
+    files_retained: u64,
 }
 
 impl From<(u64, u64, &ScanStats)> for ScanStatsEvent {
@@ -165,6 +209,7 @@ impl From<(u64, u64, &ScanStats)> for ScanStatsEvent {
             mft_attempted: s.mft_attempted,
             mft_succeeded: s.mft_succeeded,
             mft_ms: s.mft_ms,
+            fallback_reason: s.fallback_reason.clone(),
             walk_ms: s.walk_ms,
             build_tree_ms: s.build_tree_ms,
             scanner_total_ms: s.total_ms,
@@ -173,6 +218,7 @@ impl From<(u64, u64, &ScanStats)> for ScanStatsEvent {
             files_seen: s.files_seen,
             bytes_seen: s.bytes_seen,
             dirs_in_acc: s.dirs_in_acc,
+            files_retained: s.files_retained,
         }
     }
 }
@@ -1318,6 +1364,7 @@ pub fn run() {
             app.manage(AppState {
                 scaffolds: Mutex::new(scaffolds),
                 advisor: Mutex::new(None),
+                scan_cancel: Mutex::new(None),
                 quarantine_root,
                 undo_log,
             });
@@ -1325,6 +1372,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             scan_path,
+            cancel_scan,
             estimate_size,
             list_scaffolds,
             detect_scaffold,
@@ -1403,6 +1451,7 @@ fn load_all_scaffolds(handle: &AppHandle) -> Vec<Scaffold> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::Ordering;
 
     /// Verifies `pinkbin_walker` skips system trash / volume metadata directories
     /// at directory-read time. Without this prune a scope glob with a leading
@@ -1471,5 +1520,28 @@ mod tests {
             !leaked,
             "lowercase $recycle.bin variant must also be pruned"
         );
+    }
+
+    #[test]
+    fn request_scan_cancel_sets_the_active_token() {
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot = Mutex::new(Some(token.clone()));
+
+        assert!(request_scan_cancel(&slot));
+        assert!(token.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn scan_stats_event_copies_fallback_details() {
+        let stats = ScanStats {
+            fallback_reason: Some("access denied".into()),
+            files_retained: 7,
+            ..ScanStats::default()
+        };
+
+        let event = ScanStatsEvent::from((11, 2, &stats));
+
+        assert_eq!(event.fallback_reason.as_deref(), Some("access denied"));
+        assert_eq!(event.files_retained, 7);
     }
 }

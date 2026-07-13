@@ -109,6 +109,7 @@ impl ProtectionPolicy {
 pub struct ItemResult {
     pub path: PathBuf,
     pub success: bool,
+    pub released_bytes: u64,
     pub error: Option<String>,
     pub entry: Option<UndoEntry>,
 }
@@ -161,6 +162,7 @@ pub fn execute_report(
     }
 
     for (index, path) in plan.paths.iter().enumerate() {
+        let measured_bytes = measure_path(path);
         let action_result: anyhow::Result<Option<PathBuf>> = if dry_run {
             Ok(None)
         } else {
@@ -208,6 +210,7 @@ pub fn execute_report(
                 results.push(ItemResult {
                     path: path.clone(),
                     success: true,
+                    released_bytes: measured_bytes,
                     error: None,
                     entry: Some(entry),
                 });
@@ -215,6 +218,7 @@ pub fn execute_report(
             Err(error) => results.push(ItemResult {
                 path: path.clone(),
                 success: false,
+                released_bytes: 0,
                 error: Some(error.to_string()),
                 entry: None,
             }),
@@ -229,6 +233,24 @@ pub fn execute_report(
         dry_run,
         results,
     })
+}
+
+fn measure_path(path: &Path) -> u64 {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if metadata.file_type().is_symlink() {
+        return 0;
+    }
+    if metadata.is_file() {
+        return metadata.len();
+    }
+    std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| measure_path(&entry.path()))
+        .fold(0, u64::saturating_add)
 }
 
 pub fn restore_quarantine(entry: &UndoEntry, policy: &ProtectionPolicy) -> anyhow::Result<()> {
@@ -397,6 +419,7 @@ mod tests {
         assert!(!report.operation_id.is_empty());
         assert_eq!(report.results.len(), 1);
         assert!(report.results[0].success);
+        assert_eq!(report.results[0].released_bytes, 1);
         assert!(!log.exists());
     }
 

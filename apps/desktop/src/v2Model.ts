@@ -1,5 +1,18 @@
 import type { DirectorySummary } from './types';
 
+export function sortDirectories(rows: DirectorySummary[], descending: boolean): DirectorySummary[] {
+  return [...rows].sort((left, right) => {
+    const bySize = descending ? right.size - left.size : left.size - right.size;
+    return bySize || left.path.localeCompare(right.path, 'zh-CN');
+  });
+}
+
+export function filterDirectories(rows: DirectorySummary[], query: string): DirectorySummary[] {
+  const normalized = query.trim().toLocaleLowerCase();
+  if (!normalized) return rows;
+  return rows.filter((row) => `${row.name} ${row.path}`.toLocaleLowerCase().includes(normalized));
+}
+
 export function toggleSelection(selected: ReadonlySet<string>, directory: DirectorySummary): Set<string> {
   const next = new Set(selected);
   if (directory.protected) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { DirectorySummary } from './types.ts';
-import { isDemoEnabled, selectionStats, toggleSelection, virtualWindow } from './v2Model.ts';
+import { filterDirectories, isDemoEnabled, selectionStats, sortDirectories, toggleSelection, virtualWindow } from './v2Model.ts';
 
 const directory = (path: string, size: number, protectedPath = false): DirectorySummary => ({
   name: path.split('\\').pop() || path,
@@ -40,3 +40,16 @@ test('demo mode is impossible in production', () => {
   assert.equal(isDemoEnabled('', true), false);
 });
 
+test('directory sorting is stable for equal sizes', () => {
+  const rows = [directory('C:\\beta', 20), directory('C:\\alpha', 20), directory('C:\\large', 30)];
+
+  assert.deepEqual(sortDirectories(rows, true).map((row) => row.path), ['C:\\large', 'C:\\alpha', 'C:\\beta']);
+  assert.deepEqual(sortDirectories(rows, false).map((row) => row.path), ['C:\\alpha', 'C:\\beta', 'C:\\large']);
+});
+
+test('directory search matches name or long path case-insensitively', () => {
+  const rows = [directory('C:\\Users\\alex\\WeChat Files', 20), directory('D:\\Cache', 10)];
+
+  assert.deepEqual(filterDirectories(rows, 'WECHAT').map((row) => row.path), ['C:\\Users\\alex\\WeChat Files']);
+  assert.deepEqual(filterDirectories(rows, 'users\\alex').map((row) => row.path), ['C:\\Users\\alex\\WeChat Files']);
+});

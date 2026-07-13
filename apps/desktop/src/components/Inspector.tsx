@@ -29,6 +29,8 @@ type Props = {
   onReveal: (path: string) => void;
   onAnalyze: (question: string) => void;
   onOpenSettings: () => void;
+  onReviewAdvice: () => void;
+  onAddAdvice: () => void;
 };
 
 function Risk({ row }: { row: DirectorySummary }) {
@@ -60,6 +62,8 @@ export function Inspector({
   onReveal,
   onAnalyze,
   onOpenSettings,
+  onReviewAdvice,
+  onAddAdvice,
 }: Props) {
   const [tab, setTab] = useState<'details' | 'ai'>(initialTab);
   const [question, setQuestion] = useState('这个文件夹能删吗？');
@@ -136,7 +140,7 @@ export function Inspector({
             {advice.kind === 'error' && (
               <div className="ai-error"><AlertTriangle size={17} /><div><strong>分析失败</strong><span>{advice.message}</span></div></div>
             )}
-            {advice.kind === 'ready' && <Advice response={advice.response} selected={selected} />}
+            {advice.kind === 'ready' && <Advice response={advice.response} selected={selected} onReview={onReviewAdvice} onAdd={onAddAdvice} />}
           </div>
           <div className="quick-prompts" aria-label="常用问题">
             {['这个文件夹能删吗？', '删了会影响什么？', '哪些内容最占空间？', '给我一个保守方案。'].map((prompt) => (
@@ -153,7 +157,7 @@ export function Inspector({
   );
 }
 
-function Advice({ response, selected }: { response: AdvisorResponse; selected: DirectorySummary }) {
+function Advice({ response, selected, onReview, onAdd }: { response: AdvisorResponse; selected: DirectorySummary; onReview: () => void; onAdd: () => void }) {
   const affected = response.safe_to_delete ? '仅影响可重新生成的缓存；执行前仍需检查范围。' : '整体删除可能影响应用数据或历史记录。';
   const reclaimable = response.safe_to_delete ? selected.size * 0.7 : selected.size * 0.28;
   return (
@@ -165,7 +169,7 @@ function Advice({ response, selected }: { response: AdvisorResponse; selected: D
       <section><h3>可能影响</h3><p>{affected}</p></section>
       <div className="advice-release"><span>预计可释放</span><strong>{formatBytes(reclaimable)}</strong></div>
       <p className="disclaimer">AI 仅根据目录元数据提供建议，结果可能不完整。最终范围由本地安全规则复核。</p>
-      <div className="advice-actions"><button className="secondary-button">查看清理范围</button><button className="primary-button" disabled={!response.safe_to_delete}>按建议加入待处理</button></div>
+      <div className="advice-actions"><button className="secondary-button" onClick={onReview}>查看清理范围</button><button className="primary-button" disabled={!response.safe_to_delete} onClick={onAdd}>按建议加入待处理</button></div>
     </article>
   );
 }

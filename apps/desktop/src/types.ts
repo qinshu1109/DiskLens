@@ -73,6 +73,7 @@ export interface Scaffold {
 }
 
 export interface AdvisorRequest {
+  question?: string | null;
   path: string;
   size_bytes: number;
   file_count: number;
@@ -127,6 +128,7 @@ export interface UndoEntry {
 export interface CleanupItemResult {
   path: string;
   success: boolean;
+  released_bytes: number;
   error?: string | null;
   entry?: UndoEntry | null;
 }

@@ -12,6 +12,8 @@ pub struct ExtShare {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvisorRequest {
+    #[serde(default)]
+    pub question: Option<String>,
     pub path: String,
     pub size_bytes: u64,
     pub file_count: u64,
@@ -326,9 +328,11 @@ fn strip_codefence(s: &str) -> &str {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn request(path: &str) -> AdvisorRequest {
         AdvisorRequest {
+            question: None,
             path: path.into(),
             size_bytes: 42,
             file_count: 3,
@@ -336,6 +340,31 @@ mod tests {
             sample_paths: Vec::new(),
             neighbors: Vec::new(),
             scaffold_hint: None,
+        }
+    }
+
+    async fn response_server(status: &str, body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn openai(base_url: String) -> Provider {
+        Provider::OpenAI {
+            api_key: "test-only".into(),
+            model: "test".into(),
+            base_url,
         }
     }
 
@@ -388,5 +417,54 @@ mod tests {
 
         assert!(error.to_string().to_lowercase().contains("timed out"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_structured_success_is_parsed() {
+        let content = serde_json::json!({
+            "what": "renewable cache",
+            "category": "app_cache",
+            "safe_to_delete": true,
+            "risk": "low",
+            "action": "delete",
+            "reasoning": "can be regenerated",
+            "needs_inspection": false
+        })
+        .to_string();
+        let body = serde_json::json!({
+            "choices": [{ "message": { "content": content } }]
+        })
+        .to_string();
+        let (base_url, server) = response_server("200 OK", body).await;
+
+        let response = advise_with_options(
+            &openai(base_url),
+            &request("C:\\SafeCache"),
+            AdviceStyle::Balanced,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        assert!(response.safe_to_delete);
+        assert_eq!(response.action, "recycle");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_http_error_is_returned() {
+        let (base_url, server) = response_server("500 Internal Server Error", "{}".into()).await;
+
+        let error = advise_with_options(
+            &openai(base_url),
+            &request("C:\\SafeCache"),
+            AdviceStyle::Conservative,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("500"));
+        server.await.unwrap();
     }
 }

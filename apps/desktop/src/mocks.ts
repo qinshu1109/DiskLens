@@ -317,6 +317,7 @@ export async function execute(plan: Plan, dryRun: boolean): Promise<CleanupRepor
     results: plan.paths.map((src) => ({
       path: src,
       success: true,
+      released_bytes: 1024 ** 3,
       error: null,
       entry: {
         operation_id: operationId,

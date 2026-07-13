@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Folder, MoreHorizontal, ShieldCheck } from 'lucide-react';
 import { formatBytes, formatCount } from '../format';
 import type { DirectorySummary } from '../types';
-import { virtualWindow } from '../v2Model';
+import { sortDirectories, virtualWindow } from '../v2Model';
 
 const ROW_HEIGHT = 54;
 const OVERSCAN = 4;
@@ -39,8 +39,10 @@ export function DirectoryTable({
   const viewportRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(560);
-  const visible = virtualWindow(scrollTop, viewportHeight, ROW_HEIGHT, rows.length, OVERSCAN);
-  const slice = useMemo(() => rows.slice(visible.start, visible.end), [rows, visible.end, visible.start]);
+  const [descending, setDescending] = useState(true);
+  const sortedRows = useMemo(() => sortDirectories(rows, descending), [descending, rows]);
+  const visible = virtualWindow(scrollTop, viewportHeight, ROW_HEIGHT, sortedRows.length, OVERSCAN);
+  const slice = useMemo(() => sortedRows.slice(visible.start, visible.end), [sortedRows, visible.end, visible.start]);
   const selectable = rows.filter((row) => !row.protected);
   const allChecked = selectable.length > 0 && selectable.every((row) => checkedPaths.has(row.path));
   const partiallyChecked = selectable.some((row) => checkedPaths.has(row.path));
@@ -50,7 +52,7 @@ export function DirectoryTable({
       <div className="table-heading">
         <div>
           <h2>目录</h2>
-          <span>{total.toLocaleString()} 个结果，按大小排序</span>
+        <span>{total.toLocaleString()} 个结果，按大小{descending ? '降序' : '升序'}</span>
         </div>
         <span className="table-help">勾选只会加入清理预览，不会立即删除</span>
       </div>
@@ -66,7 +68,7 @@ export function DirectoryTable({
           />
         </label>
         <span>文件夹</span>
-        <button className="sort-button" type="button" aria-label="当前按大小降序排列">大小 ↓</button>
+        <button className="sort-button" type="button" aria-label={`当前按大小${descending ? '降序' : '升序'}排列，点击切换`} onClick={() => setDescending((value) => !value)}>大小 {descending ? '↓' : '↑'}</button>
         <span className="optional-column usage-column">占用</span>
         <span className="optional-column count-column">项目</span>
         <span>风险</span>

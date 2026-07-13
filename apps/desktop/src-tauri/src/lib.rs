@@ -1151,6 +1151,22 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_recycle_bin() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("shell:RecycleBinFolder")
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows Recycle Bin is unavailable on this platform".into())
+    }
+}
+
+#[tauri::command]
 fn execute_plan(
     state: State<'_, AppState>,
     plan: Plan,
@@ -1580,6 +1596,7 @@ async fn test_advisor(settings: AdvisorSettingsInput) -> Result<(), String> {
         base_url: settings.base_url.clone(),
     };
     let request = AdvisorRequest {
+        question: Some("请确认接口可以返回结构化 JSON。".into()),
         path: "C:\\Pinkbin-connection-test".into(),
         size_bytes: 0,
         file_count: 0,
@@ -1662,6 +1679,7 @@ pub fn run() {
             advise,
             inspect_path,
             reveal_in_explorer,
+            open_recycle_bin,
             execute_plan,
             set_advisor,
             get_advisor_settings,
@@ -1735,6 +1753,58 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::Ordering;
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_policy_blocks_required_windows_roots_and_allows_temp_fixture() {
+        let policy = desktop_protection_policy();
+        let mut protected = Vec::new();
+        for name in [
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "USERPROFILE",
+        ] {
+            if let Some(path) = std::env::var_os(name) {
+                protected.push(PathBuf::from(path));
+            }
+        }
+        if let Some(system_drive) = std::env::var_os("SystemDrive") {
+            let drive = PathBuf::from(system_drive);
+            protected.extend([
+                PathBuf::from(format!("{}\\", drive.display())),
+                drive.join("Users"),
+                drive.join("System Volume Information"),
+                drive.join("$Recycle.Bin"),
+            ]);
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            protected.push(
+                PathBuf::from(app_data).join("Microsoft/Windows/Start Menu/Programs/Startup"),
+            );
+        }
+        if let Ok(executable) = std::env::current_exe() {
+            protected.push(executable.parent().unwrap().to_path_buf());
+        }
+        protected.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .to_path_buf(),
+        );
+
+        for path in protected {
+            assert!(
+                policy.protection_reason(&path).is_some(),
+                "required path was not protected: {}",
+                path.display()
+            );
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        assert!(policy.protection_reason(fixture.path()).is_none());
+    }
 
     /// Verifies `pinkbin_walker` skips system trash / volume metadata directories
     /// at directory-read time. Without this prune a scope glob with a leading

@@ -13,6 +13,43 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(windows)]
+static MFT_PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn catch_current_thread_panic_silently<F, T>(operation: F) -> std::thread::Result<T>
+where
+    F: FnOnce() -> T,
+{
+    let _hook_guard = MFT_PANIC_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current_thread = std::thread::current().id();
+    let previous_hook = Arc::new(std::sync::Mutex::new(Some(std::panic::take_hook())));
+    let previous_for_hook = previous_hook.clone();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        if std::thread::current().id() != current_thread {
+            let hook = previous_for_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hook) = hook.as_ref() {
+                hook(panic_info);
+            }
+        }
+    }));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
+    drop(std::panic::take_hook());
+    let original = previous_hook
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(original) = original {
+        std::panic::set_hook(original);
+    }
+    result
+}
+
 /// 系统级"垃圾/卷元数据"目录名（lowercase）。scanner 扫盘时整树跳过。
 /// 不只是性能：让回收站进 Node tree 会被前端 fallback 的 name_contains
 /// 当成"伪 app 数据 root"——用户曾把 xwechat_files 删进回收站后，
@@ -162,7 +199,7 @@ where
             // ReFS, removable media) instead of returning an Err. Catch it so
             // we always fall back to walkdir cleanly. AssertUnwindSafe is OK
             // because we don't observe partial state on panic.
-            let mft_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mft_result = catch_current_thread_panic_silently(|| {
                 mft::scan_volume(letter, subroot, |records, bytes| {
                     progress(&ScanProgress {
                         files_seen: records,
@@ -170,7 +207,7 @@ where
                         current_path: format!("MFT record {}", records),
                     });
                 })
-            }))
+            })
             .unwrap_or_else(|_| {
                 Err(anyhow::anyhow!(
                     "MFT scan panicked (likely non-NTFS volume)"

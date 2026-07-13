@@ -382,6 +382,23 @@ input[type="checkbox"]:disabled { cursor: not-allowed; }
 .preview-warning { margin: 0; padding: 12px 18px; color: var(--muted); font-size: 0.75rem; }
 .danger-action { background: var(--danger); border-color: var(--danger); }
 .danger-action:hover:not(:disabled) { background: #a92c2c; }
+.success-mark { color: var(--success); background: var(--success-bg); }
+.warning-mark { color: var(--warning); background: var(--warning-bg); }
+.result-body { display: grid; gap: 14px; padding: 18px; }
+.result-metrics { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 1px; overflow: hidden; background: var(--border); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.result-metrics > div { padding: 13px 14px; background: var(--surface); }
+.result-metrics span, .result-metrics strong { display: block; }
+.result-metrics span { color: var(--muted); font-size: 0.75rem; }
+.result-metrics strong { margin-top: 2px; font-size: 1.125rem; font-variant-numeric: tabular-nums; }
+.operation-id { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 9px 11px; background: #f8f9fb; border-radius: var(--radius-sm); }
+.operation-id span { color: var(--muted); font-size: 0.75rem; }
+.operation-id code { overflow: hidden; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.75rem; text-overflow: ellipsis; white-space: nowrap; }
+.failure-list { display: grid; gap: 8px; padding: 11px 12px; color: var(--danger); background: var(--danger-bg); border-radius: var(--radius-md); }
+.failure-list > div span, .failure-list > div small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.failure-list > div small { color: #8c3b3b; }
+.recovery-notice { display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; color: #37506c; background: #f3f7fd; border-radius: var(--radius-md); }
+.recovery-notice strong, .recovery-notice span { display: block; }
+.recovery-notice span { margin-top: 2px; font-size: 0.75rem; }
 
 .spin { animation: rotate 0.8s linear infinite; }
 @keyframes rotate { to { transform: rotate(360deg); } }

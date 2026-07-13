@@ -88,6 +88,9 @@ export const api = {
   revealInExplorer: (path: string) =>
     isTauri ? invoke<void>('reveal_in_explorer', { path }) : Promise.resolve(),
 
+  openRecycleBin: () =>
+    isTauri ? invoke<void>('open_recycle_bin') : Promise.resolve(),
+
   execute: (plan: Plan, dryRun: boolean) =>
     isTauri ? invoke<CleanupReport>('execute_plan', { plan, dryRun }) : mocks.execute(plan, dryRun),
 

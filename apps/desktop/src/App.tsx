@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   HardDrive,
   LoaderCircle,
   Maximize2,
   Minus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings as SettingsIcon,
   Trash2,
@@ -23,8 +26,8 @@ import { PROJECT_NAME } from './config';
 import { DEMO_ADVICE, DEMO_DIRECTORIES, DEMO_SCAN_RESULT, DEMO_VOLUME } from './demoData';
 import { isTauri } from './env';
 import { formatBytes, formatCount } from './format';
-import type { DirectorySummary, ScanResult } from './types';
-import { isDemoEnabled, selectionStats, toggleSelection } from './v2Model';
+import type { CleanupReport, DirectorySummary, ScanResult } from './types';
+import { filterDirectories, isDemoEnabled, selectionStats, toggleSelection } from './v2Model';
 
 type ScanStatus = 'idle' | 'scanning' | 'complete' | 'error';
 type Volume = { total: number; used: number; free: number; reclaimable: number };
@@ -46,6 +49,7 @@ const demo = isDemoEnabled(window.location.search, import.meta.env.DEV);
 export default function App() {
   const [result, setResult] = useState<ScanResult | null>(demo ? DEMO_SCAN_RESULT : null);
   const [rows, setRows] = useState<DirectorySummary[]>(demo ? DEMO_DIRECTORIES : []);
+  const [knownRows, setKnownRows] = useState<DirectorySummary[]>(demo ? DEMO_DIRECTORIES : []);
   const [pickedPath, setPickedPath] = useState(demo ? 'C:\\' : '');
   const [selectedPath, setSelectedPath] = useState<string | null>(demo ? DEMO_DIRECTORIES[2].path : null);
   const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => demo ? new Set([DEMO_DIRECTORIES[2].path, DEMO_DIRECTORIES[8].path]) : new Set());
@@ -61,12 +65,13 @@ export default function App() {
   const [advice, setAdvice] = useState<AdviceState>(demo ? { kind: 'ready', response: DEMO_ADVICE } : { kind: 'unconfigured' });
   const [previewOpen, setPreviewOpen] = useState(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [cleanupResult, setCleanupResult] = useState<CleanupReport | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'warning'; text: string } | null>(null);
   const lastStats = useRef<ScanStatsEvent | null>(null);
 
-  const selected = useMemo(() => rows.find((row) => row.path === selectedPath) ?? result?.root ?? null, [result, rows, selectedPath]);
-  const checked = useMemo(() => selectionStats(rows, checkedPaths), [checkedPaths, rows]);
-  const selectedRows = useMemo(() => rows.filter((row) => checkedPaths.has(row.path) && !row.protected), [checkedPaths, rows]);
+  const selected = useMemo(() => knownRows.find((row) => row.path === selectedPath) ?? result?.root ?? null, [knownRows, result, selectedPath]);
+  const checked = useMemo(() => selectionStats(knownRows, checkedPaths), [checkedPaths, knownRows]);
+  const selectedRows = useMemo(() => knownRows.filter((row) => checkedPaths.has(row.path) && !row.protected), [checkedPaths, knownRows]);
 
   useEffect(() => {
     if (demo) return;
@@ -89,13 +94,17 @@ export default function App() {
     if (!result) return;
     const timer = window.setTimeout(async () => {
       if (demo) {
-        const normalized = query.trim().toLocaleLowerCase();
-        setRows(normalized ? DEMO_DIRECTORIES.filter((row) => `${row.name} ${row.path}`.toLocaleLowerCase().includes(normalized)) : DEMO_DIRECTORIES);
+        setRows(filterDirectories(DEMO_DIRECTORIES, query));
         return;
       }
       try {
         const page = await api.listDirectories(query.trim() ? null : result.root.path, query, 0, 500);
         setRows(page.items);
+        setKnownRows((current) => {
+          const merged = new Map(current.map((row) => [row.path, row]));
+          for (const row of page.items) merged.set(row.path, row);
+          return [...merged.values()];
+        });
       } catch (loadError) {
         setError(`读取目录索引失败：${String(loadError)}`);
       }
@@ -116,9 +125,9 @@ export default function App() {
   const updateVolume = async (path: string, scanResult: ScanResult) => {
     const info = await api.volumeInfo(path).catch(() => null);
     if (info) {
-      setVolume({ total: info.total_bytes, used: info.used_bytes, free: info.free_bytes, reclaimable: checked.bytes });
+      setVolume({ total: info.total_bytes, used: info.used_bytes, free: info.free_bytes, reclaimable: 0 });
     } else {
-      setVolume({ total: scanResult.root.size, used: scanResult.root.size, free: 0, reclaimable: checked.bytes });
+      setVolume({ total: scanResult.root.size, used: scanResult.root.size, free: 0, reclaimable: 0 });
     }
   };
 
@@ -134,7 +143,7 @@ export default function App() {
     try {
       const next = await api.scan(pickedPath);
       const measured = performance.now() - started;
-      setResult(next); setRows(next.page.items); setSelectedPath(next.page.items[0]?.path ?? next.root.path); setCheckedPaths(new Set()); setQuery('');
+      setResult(next); setRows(next.page.items); setKnownRows(next.page.items); setSelectedPath(next.page.items[0]?.path ?? next.root.path); setCheckedPaths(new Set()); setQuery('');
       const backendStats = lastStats.current as unknown as ScanStatsEvent | null;
       setElapsedMs(backendStats?.cmd_total_ms ?? measured);
       if (backendStats?.mode === 'walkdir') setCompatibility(backendStats.fallback_reason ?? 'MFT 快速扫描不可用');
@@ -163,12 +172,13 @@ export default function App() {
     });
   };
 
-  const analyze = async (_question: string) => {
+  const analyze = async (question: string) => {
     if (!selected || !aiConfigured) { setAdvice({ kind: 'unconfigured' }); return; }
     if (demo) { setAdvice({ kind: 'loading' }); window.setTimeout(() => setAdvice({ kind: 'ready', response: DEMO_ADVICE }), 520); return; }
     setAdvice({ kind: 'loading' });
     try {
       const response = await api.advise({
+        question,
         path: selected.path,
         size_bytes: selected.size,
         file_count: selected.file_count,
@@ -188,9 +198,8 @@ export default function App() {
     setCleanupBusy(true); setNotice(null);
     try {
       const report = await api.execute({ action: 'recycle', paths: selectedRows.map((row) => row.path), reason: 'V2 reviewed cleanup' }, false);
-      const successes = report.results.filter((item) => item.success).length;
       setPreviewOpen(false); setCheckedPaths(new Set());
-      setNotice({ tone: successes === selectedRows.length ? 'success' : 'warning', text: successes === selectedRows.length ? `已将 ${successes} 个目录移入回收站，可在回收站恢复。操作 ID：${report.operation_id}` : `清理部分完成：成功 ${successes} 个，操作 ID：${report.operation_id}。请检查未完成项目。` });
+      setCleanupResult(report);
       if (!demo && result) await scan();
     } catch (cleanupError) {
       setNotice({ tone: 'warning', text: `清理未完成：${String(cleanupError)}` });
@@ -241,6 +250,18 @@ export default function App() {
           onReveal={(path) => api.revealInExplorer(path).catch((revealError) => setError(String(revealError)))}
           onAnalyze={analyze}
           onOpenSettings={() => setShowSettings(true)}
+          onReviewAdvice={() => {
+            if (!selected || advice.kind !== 'ready') return;
+            if (!advice.response.safe_to_delete) {
+              setNotice({ tone: 'warning', text: 'AI 未给出可直接处理的安全范围；请在“目录详情”中人工检查后再选择。' });
+              return;
+            }
+            setCheckedPaths((current) => current.has(selected.path) ? current : toggleSelection(current, selected));
+            setPreviewOpen(true);
+          }}
+          onAddAdvice={() => {
+            if (selected && advice.kind === 'ready' && advice.response.safe_to_delete && !checkedPaths.has(selected.path)) toggleRow(selected);
+          }}
         />
       </main>
 
@@ -248,6 +269,7 @@ export default function App() {
 
       {showSettings && <Settings onClose={() => setShowSettings(false)} onSaved={(configured) => { setAiConfigured(configured); setAdvice(configured ? { kind: 'idle' } : { kind: 'unconfigured' }); }} />}
       {previewOpen && <CleanupPreview rows={selectedRows} bytes={checked.bytes} busy={cleanupBusy} onCancel={() => setPreviewOpen(false)} onConfirm={executeCleanup} />}
+      {cleanupResult && <CleanupResultModal report={cleanupResult} onClose={() => setCleanupResult(null)} onRecover={() => api.openRecycleBin().catch((recoverError) => setNotice({ tone: 'warning', text: `无法打开回收站：${String(recoverError)}` }))} />}
     </div>
   );
 }
@@ -305,6 +327,37 @@ function CleanupPreview({ rows, bytes, busy, onCancel, onConfirm }: { rows: Dire
         <div className="preview-total"><span>预计释放 {rows.length} 个目录</span><strong>{formatBytes(bytes)}</strong></div>
         <p className="preview-warning">执行前后端会再次检查受保护路径。移入回收站后可手动恢复；若单项失败，其余结果会单独记录。</p>
         <footer className="modal-actions"><div className="action-spacer" /><button className="secondary-button" onClick={onCancel} disabled={busy}>取消</button><button className="primary-button danger-action" onClick={onConfirm} disabled={busy}>{busy ? '正在处理…' : '移至回收站'}</button></footer>
+      </section>
+    </div>
+  );
+}
+
+function CleanupResultModal({ report, onClose, onRecover }: { report: CleanupReport; onClose: () => void; onRecover: () => void }) {
+  const successes = report.results.filter((item) => item.success);
+  const failures = report.results.filter((item) => !item.success);
+  const released = successes.reduce((total, item) => total + item.released_bytes, 0);
+  const complete = failures.length === 0;
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="cleanup-modal result-modal" role="dialog" aria-modal="true" aria-labelledby="result-title">
+        <header className="modal-titlebar">
+          <div>
+            <span className={`modal-mark ${complete ? 'success-mark' : 'warning-mark'}`}>{complete ? <CheckCircle2 size={20} /> : <AlertTriangle size={20} />}</span>
+            <div><h2 id="result-title">{complete ? '清理已完成' : '清理部分完成'}</h2><p>每个项目均已独立记录结果</p></div>
+          </div>
+          <button className="icon-button subtle" onClick={onClose} aria-label="关闭清理结果"><X size={18} /></button>
+        </header>
+        <div className="result-body">
+          <div className="result-metrics">
+            <div><span>实际释放</span><strong>{formatBytes(released)}</strong></div>
+            <div><span>成功</span><strong>{successes.length}</strong></div>
+            <div><span>失败</span><strong>{failures.length}</strong></div>
+          </div>
+          <div className="operation-id"><span>操作 ID</span><code>{report.operation_id}</code></div>
+          {failures.length > 0 && <div className="failure-list"><strong>未完成项目</strong>{failures.map((item) => <div key={item.path}><span title={item.path}>{item.path}</span><small>{item.error ?? '未知错误'}</small></div>)}</div>}
+          <div className="recovery-notice"><RotateCcw size={17} /><div><strong>需要撤销？</strong><span>项目已移入 Windows 回收站。打开回收站，选择对应项目并执行“还原”。</span></div></div>
+        </div>
+        <footer className="modal-actions"><button className="secondary-button" onClick={onRecover}><RotateCcw size={15} />打开回收站恢复</button><div className="action-spacer" /><button className="primary-button" onClick={onClose}>完成</button></footer>
       </section>
     </div>
   );

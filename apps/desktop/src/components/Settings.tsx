@@ -1,142 +1,135 @@
 import { useEffect, useState } from 'react';
-import { X, CheckCircle2, Info, Eye, EyeOff } from 'lucide-react';
+import { CheckCircle2, Eye, EyeOff, Info, LoaderCircle, X } from 'lucide-react';
 import { api } from '../api';
-import { isTauri } from '../env';
-import { loadSettings, saveSettings, clearSettings, type Provider } from '../advisorClient';
+import type { AdvisorSettings, AdvisorSettingsInput } from '../types';
 
-type Props = { onClose: () => void };
+type Props = {
+  onClose: () => void;
+  onSaved: (configured: boolean) => void;
+};
 
-// Detect which on-the-wire protocol to use from the Base URL alone, so the
-// user doesn't have to think about "协议". Heuristics cover the cases users
-// actually run into; everything else falls through to OpenAI (the de-facto
-// universal standard for relays + national providers).
-function detectProvider(baseUrl: string): Provider {
-  const u = baseUrl.toLowerCase();
-  if (!u) return 'openai';
-  if (u.includes('11434') || u.includes('localhost') || u.includes('127.0.0.1') || u.includes('/api/chat')) return 'ollama';
-  // 识别带 anthropic 字样的代理子域名（如 anthropic.novadiffusion.com），
-  // 不仅是官方 anthropic.com。误识别风险极小——OpenAI 协议代理几乎不会
-  // 把 anthropic 写进域名里。
-  if (u.includes('anthropic') || u.includes('/v1/messages')) return 'anthropic';
-  if (u.includes('googleapis.com') || u.includes('generativelanguage')) return 'gemini';
-  return 'openai';
-}
+const defaults: AdvisorSettings = {
+  base_url: 'https://api.openai.com/v1',
+  model: 'gpt-4.1-mini',
+  style: 'conservative',
+  timeout_seconds: 30,
+  configured: false,
+};
 
-export function Settings({ onClose }: Props) {
-  const [baseUrl, setBaseUrl] = useState('');
+export function Settings({ onClose, onSaved }: Props) {
+  const [settings, setSettings] = useState(defaults);
   const [apiKey, setApiKey] = useState('');
-  const [model, setModel] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [status, setStatus] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
-    const existing = loadSettings();
-    if (existing) {
-      setModel(existing.model);
-      setApiKey(existing.apiKey);
-      setBaseUrl(existing.baseUrl);
-      setSaved(true);
-    }
+    api.getAdvisorSettings()
+      .then((value) => setSettings(value))
+      .catch((error) => setStatus({ tone: 'error', message: `读取设置失败：${String(error)}` }))
+      .finally(() => setLoading(false));
   }, []);
 
-  const provider = detectProvider(baseUrl);
-  const needsKey = provider !== 'ollama';
+  const payload = (): AdvisorSettingsInput => ({
+    base_url: settings.base_url.trim(),
+    api_key: apiKey.trim() || null,
+    model: settings.model.trim(),
+    style: settings.style,
+    timeout_seconds: settings.timeout_seconds,
+  });
 
-  const save = async () => {
-    setErr(null); setMsg(null);
-    if (!baseUrl.trim()) { setErr('请填 Base URL'); return; }
-    if (!model.trim())   { setErr('请填 Model 名'); return; }
-    if (needsKey && !apiKey.trim()) { setErr('请填 API Key'); return; }
+  const validate = () => {
+    if (!settings.base_url.trim()) return '请填写 Base URL。';
+    if (!settings.model.trim()) return '请填写模型名称。';
+    if (!settings.configured && !apiKey.trim()) return '首次配置需要填写 API Key。';
+    if (settings.timeout_seconds < 5 || settings.timeout_seconds > 120) return '请求超时必须在 5–120 秒之间。';
+    return null;
+  };
+
+  const test = async () => {
+    const issue = validate();
+    if (issue) { setStatus({ tone: 'error', message: issue }); return; }
+    setTesting(true); setStatus(null);
     try {
-      saveSettings({ provider, model, apiKey, baseUrl });
-      if (isTauri) {
-        await api.setAdvisor(provider, model, needsKey ? apiKey : undefined, baseUrl);
-      }
-      setMsg('已保存 · key 只存在你本机 localStorage');
-      setSaved(true);
-    } catch (e) {
-      setErr(String(e));
+      await api.testAdvisor(payload());
+      setStatus({ tone: 'success', message: '连接成功，接口已返回有效响应。' });
+    } catch (error) {
+      setStatus({ tone: 'error', message: `连接失败：${String(error)}` });
+    } finally {
+      setTesting(false);
     }
   };
 
-  const wipe = () => {
-    clearSettings();
-    setApiKey('');
-    setBaseUrl('');
-    setModel('');
-    setSaved(false);
-    setMsg('已清除本地保存的配置');
+  const save = async () => {
+    const issue = validate();
+    if (issue) { setStatus({ tone: 'error', message: issue }); return; }
+    setSaving(true); setStatus(null);
+    try {
+      const saved = await api.saveAdvisorSettings(payload());
+      onSaved(saved.configured);
+      onClose();
+    } catch (error) {
+      setStatus({ tone: 'error', message: `保存失败：${String(error)}` });
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div className="modal-bg" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <div>AI 顾问设置 {saved && <CheckCircle2 size={16} style={{ verticalAlign: 'middle', marginLeft: 6, color: 'var(--pink-deep)' }} />}</div>
-          <button className="ghost icon" onClick={onClose}><X size={16} /></button>
-        </div>
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <header className="modal-titlebar">
+          <div><span className="modal-mark">AI</span><div><h2 id="settings-title">AI 分析设置</h2><p>OpenAI-compatible 自定义接口</p></div></div>
+          <button className="icon-button subtle" onClick={onClose} aria-label="关闭设置"><X size={18} /></button>
+        </header>
 
-        <p className="hint">
-          <Info size={12} />
-          <span>填你服务商给你的 Base URL、API Key 和模型名。OpenAI、DeepSeek、Kimi、各种中转都直接填就能用；本地 Ollama 不用 Key。</span>
-        </p>
+        <div className="settings-body" aria-busy={loading}>
+          <div className="data-notice"><Info size={16} /><span>只发送目录路径、大小、文件数和扩展名分布；不会读取或上传文件内容。</span></div>
 
-        <label className="field">
-          <span>Base URL</span>
-          <input
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            placeholder="https://api.openai.com/v1"
-          />
-        </label>
+          <label className="form-field">
+            <span>Base URL</span>
+            <input value={settings.base_url} onChange={(event) => setSettings({ ...settings, base_url: event.target.value })} placeholder="https://api.openai.com/v1" disabled={loading} />
+          </label>
 
-        {needsKey && (
-          <label className="field">
-            <span>API Key（只存本机，永不上传）</span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <input
-                type={showKey ? 'text' : 'password'}
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="sk-..."
-                style={{ flex: 1 }}
-              />
-              <button
-                type="button"
-                className="ghost icon"
-                onClick={() => setShowKey((v) => !v)}
-                title={showKey ? '隐藏' : '显示'}
-              >
-                {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
-              </button>
+          <label className="form-field">
+            <span>API Key <small>{settings.configured ? '已安全保存在 Windows 凭据管理器；留空表示不更换' : '首次配置必填'}</small></span>
+            <div className="password-field">
+              <input type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={settings.configured ? '••••••••••••••••' : 'sk-…'} autoComplete="off" disabled={loading} />
+              <button type="button" className="icon-button subtle" onClick={() => setShowKey((value) => !value)} aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}>{showKey ? <EyeOff size={17} /> : <Eye size={17} />}</button>
             </div>
           </label>
-        )}
 
-        <label className="field">
-          <span>Model · 模型名</span>
-          <input
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            placeholder="gpt-4o-mini · deepseek-chat · claude-haiku-4-5 …"
-          />
-        </label>
+          <label className="form-field">
+            <span>模型</span>
+            <input list="model-suggestions" value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="输入模型名称" disabled={loading} />
+            <datalist id="model-suggestions"><option value="gpt-4.1-mini" /><option value="deepseek-chat" /><option value="qwen-plus" /></datalist>
+          </label>
 
-        {msg && <div className="ok">{msg}</div>}
-        {err && <div className="error">{err}</div>}
+          <div className="settings-row">
+            <label className="form-field">
+              <span>分析风格</span>
+              <select value={settings.style} onChange={(event) => setSettings({ ...settings, style: event.target.value as AdvisorSettings['style'] })} disabled={loading}>
+                <option value="conservative">保守</option><option value="balanced">平衡</option><option value="aggressive">激进</option>
+              </select>
+            </label>
+            <label className="form-field">
+              <span>请求超时</span>
+              <div className="suffix-field"><input type="number" min={5} max={120} value={settings.timeout_seconds} onChange={(event) => setSettings({ ...settings, timeout_seconds: Number(event.target.value) })} disabled={loading} /><span>秒</span></div>
+            </label>
+          </div>
 
-        <div className="modal-actions">
-          {saved && <button className="ghost" onClick={wipe}>清除</button>}
-          <button className="primary" onClick={save}>保存</button>
-          <button className="ghost" onClick={onClose}>关闭</button>
+          {status && <div className={`form-status ${status.tone}`}>{status.tone === 'success' && <CheckCircle2 size={16} />}<span>{status.message}</span></div>}
         </div>
 
-        <p className="muted small" style={{ marginTop: 4 }}>
-          Pinkbin 只把目录元数据发给 AI（路径、大小、文件数、扩展名分布、抽样路径），<strong>不会</strong>读取或上传文件内容。
-        </p>
-      </div>
+        <footer className="modal-actions">
+          <button className="secondary-button" onClick={test} disabled={loading || testing || saving}>{testing && <LoaderCircle className="spin" size={15} />}{testing ? '测试中…' : '测试连接'}</button>
+          <div className="action-spacer" />
+          <button className="secondary-button" onClick={onClose}>取消</button>
+          <button className="primary-button" onClick={save} disabled={loading || saving || testing}>{saving ? '保存中…' : '保存'}</button>
+        </footer>
+      </section>
     </div>
   );
 }

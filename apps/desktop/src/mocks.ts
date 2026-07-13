@@ -1,5 +1,4 @@
-import type { Node, Scaffold, AdvisorRequest, AdvisorResponse, UndoEntry, Plan, SteamInventory, WorkshopItem } from './types';
-import { callAdvisor, isConfigured, loadSettings } from './advisorClient';
+import type { Node, Scaffold, AdvisorRequest, AdvisorResponse, CleanupReport, Plan, SteamInventory, WorkshopItem } from './types';
 
 const GB = 1024 ** 3;
 
@@ -282,16 +281,6 @@ export async function inspect(path: string, n: number): Promise<string[]> {
 }
 
 export async function advise(req: AdvisorRequest): Promise<AdvisorResponse> {
-  // Try the real API first if the user has configured one in Settings.
-  const settings = loadSettings();
-  if (isConfigured(settings)) {
-    try {
-      return await callAdvisor(settings, req);
-    } catch (e) {
-      console.warn('[pinkbin] real advisor failed, falling back to canned response:', e);
-      // fall through to canned mock
-    }
-  }
   return cannedAdvice(req);
 }
 
@@ -319,15 +308,26 @@ async function cannedAdvice(req: AdvisorRequest): Promise<AdvisorResponse> {
   return { what: '（演示数据）未配置 AI Key 时使用预设回答', category: 'unknown', safe_to_delete: false, risk: 'medium', action: 'keep', reasoning: '在右上角设置里填 OpenAI / Anthropic / Ollama 的 key 后，就能拿到真正的 AI 判断。', needs_inspection: true };
 }
 
-export async function execute(plan: Plan, _dryRun: boolean): Promise<UndoEntry[]> {
+export async function execute(plan: Plan, dryRun: boolean): Promise<CleanupReport> {
   await wait(400);
-  return plan.paths.map((src) => ({
-    timestamp: new Date().toISOString(),
-    action: plan.action,
-    source: src,
-    destination: plan.action === 'quarantine' ? `${src} → quarantine` : null,
-    reason: plan.reason,
-  }));
+  const operationId = `demo-${Date.now()}`;
+  return {
+    operation_id: operationId,
+    dry_run: dryRun,
+    results: plan.paths.map((src) => ({
+      path: src,
+      success: true,
+      error: null,
+      entry: {
+        operation_id: operationId,
+        timestamp: new Date().toISOString(),
+        action: plan.action,
+        source: src,
+        destination: plan.action === 'quarantine' ? `${src} → quarantine` : null,
+        reason: plan.reason,
+      },
+    })),
+  };
 }
 
 function wait(ms: number) { return new Promise<void>((r) => setTimeout(r, ms)); }

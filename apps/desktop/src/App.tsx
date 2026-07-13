@@ -1,320 +1,311 @@
-import { useEffect, useRef, useState } from 'react';
-import { Folder, ScanLine, Settings as SettingsIcon } from 'lucide-react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  HardDrive,
+  LoaderCircle,
+  Maximize2,
+  Minus,
+  RefreshCw,
+  Search,
+  Settings as SettingsIcon,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { open } from '@tauri-apps/plugin-dialog';
 import { api } from './api';
-import { isTauri } from './env';
-import { useStore } from './store';
-import { TreeView } from './components/TreeView';
-import { ChatPanel } from './components/ChatPanel';
-import { Studio } from './components/Studio';
+import { CleanupBar } from './components/CleanupBar';
+import { DirectoryTable } from './components/DirectoryTable';
+import { Inspector, type AdviceState } from './components/Inspector';
 import { Settings } from './components/Settings';
-import { Splitter } from './components/Splitter';
-import { Logo } from './components/Logo';
-import { ErrorBoundary } from './components/ErrorBoundary';
-import { formatBytes } from './format';
-import { loadSettings, isConfigured } from './advisorClient';
-import type { DirectorySummary, Node } from './types';
+import { PROJECT_NAME } from './config';
+import { DEMO_ADVICE, DEMO_DIRECTORIES, DEMO_SCAN_RESULT, DEMO_VOLUME } from './demoData';
+import { isTauri } from './env';
+import { formatBytes, formatCount } from './format';
+import type { DirectorySummary, ScanResult } from './types';
+import { isDemoEnabled, selectionStats, toggleSelection } from './v2Model';
 
-function isDriveRoot(p: string): boolean {
-  // C: / C:\ / C:/  — anything beyond is a subfolder
-  return /^[A-Za-z]:[\\/]?$/.test(p);
+type ScanStatus = 'idle' | 'scanning' | 'complete' | 'error';
+type Volume = { total: number; used: number; free: number; reclaimable: number };
+
+interface ScanProgressEvent {
+  files_seen: number;
+  bytes_seen: number;
+  current_path: string;
 }
 
 interface ScanStatsEvent {
   mode: string;
-  mft_attempted: boolean;
-  mft_succeeded: boolean;
-  mft_ms: number;
-  walk_ms: number;
-  build_tree_ms: number;
-  scanner_total_ms: number;
-  tag_ms: number;             // post-scan walk: detect_compiled + truncation
   cmd_total_ms: number;
-  files_seen: number;
-  bytes_seen: number;
-  dirs_in_acc: number;
   fallback_reason?: string | null;
-  files_retained: number;
 }
 
-interface ScanDiag {
-  backend: ScanStatsEvent | null;
-  ipcMs: number | null;       // null when backend stats event didn't arrive
-  scanCallMs: number;         // total api.scan() round-trip
-  setRootMs: number;          // setRoot+select sync work
-  totalMs: number;            // entire scan() handler
-}
-
-const DEFAULT_LEFT = 620;
-const DEFAULT_RIGHT = 320;
-const MIN_LEFT = 320;
-const MIN_RIGHT = 220;
-const MIN_CENTER = 360;
+const demo = isDemoEnabled(window.location.search, import.meta.env.DEV);
 
 export default function App() {
-  const root = useStore((s) => s.root);
-  const setRoot = useStore((s) => s.setRoot);
-  const setScaffolds = useStore((s) => s.setScaffolds);
-  const scaffolds = useStore((s) => s.scaffolds);
-  const selectedPath = useStore((s) => s.selectedPath);
-  const select = useStore((s) => s.selectPath);
+  const [result, setResult] = useState<ScanResult | null>(demo ? DEMO_SCAN_RESULT : null);
+  const [rows, setRows] = useState<DirectorySummary[]>(demo ? DEMO_DIRECTORIES : []);
+  const [pickedPath, setPickedPath] = useState(demo ? 'C:\\' : '');
+  const [selectedPath, setSelectedPath] = useState<string | null>(demo ? DEMO_DIRECTORIES[2].path : null);
+  const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => demo ? new Set([DEMO_DIRECTORIES[2].path, DEMO_DIRECTORIES[8].path]) : new Set());
+  const [query, setQuery] = useState('');
+  const [status, setStatus] = useState<ScanStatus>(demo ? 'complete' : 'idle');
+  const [error, setError] = useState<string | null>(null);
+  const [elapsedMs, setElapsedMs] = useState<number | null>(demo ? 842 : null);
+  const [compatibility, setCompatibility] = useState<string | null>(demo ? null : null);
+  const [progress, setProgress] = useState<ScanProgressEvent | null>(null);
+  const [volume, setVolume] = useState<Volume | null>(demo ? DEMO_VOLUME : null);
+  const [showSettings, setShowSettings] = useState(() => demo && new URLSearchParams(window.location.search).get('settings') === '1');
+  const [aiConfigured, setAiConfigured] = useState(demo);
+  const [advice, setAdvice] = useState<AdviceState>(demo ? { kind: 'ready', response: DEMO_ADVICE } : { kind: 'unconfigured' });
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [notice, setNotice] = useState<{ tone: 'success' | 'warning'; text: string } | null>(null);
+  const lastStats = useRef<ScanStatsEvent | null>(null);
 
-  const [scanning, setScanning] = useState(false);
-  const [scanProgress, setScanProgress] = useState<{ files: number; bytes: number; path: string } | null>(null);
-  const [scanTotalBytes, setScanTotalBytes] = useState<number | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [pickedPath, setPickedPath] = useState<string>('');
-  const [showSettings, setShowSettings] = useState(false);
-  const [advisorTag, setAdvisorTag] = useState<{ provider: string } | null>(null);
-  const [diag, setDiag] = useState<ScanDiag | null>(null);
-  // Holds the latest scan-stats event so we can merge it into ScanDiag once
-  // api.scan() returns. Tauri emits the event right before the command resolves.
-  const lastBackendStats = useRef(null as ScanStatsEvent | null);
-
-  const refreshAdvisorTag = () => {
-    const s = loadSettings();
-    setAdvisorTag(isConfigured(s) ? { provider: s.provider } : null);
-  };
-  useEffect(() => { refreshAdvisorTag(); }, []);
-  const [leftWidth, setLeftWidth] = useState<number>(() => {
-    const v = Number(localStorage.getItem('pinkbin.leftWidth'));
-    return Number.isFinite(v) && v > MIN_LEFT ? v : DEFAULT_LEFT;
-  });
-  const [rightWidth, setRightWidth] = useState<number>(() => {
-    const v = Number(localStorage.getItem('pinkbin.rightWidth'));
-    return Number.isFinite(v) && v > MIN_RIGHT ? v : DEFAULT_RIGHT;
-  });
-
-  useEffect(() => { localStorage.setItem('pinkbin.leftWidth', String(leftWidth)); }, [leftWidth]);
-  useEffect(() => { localStorage.setItem('pinkbin.rightWidth', String(rightWidth)); }, [rightWidth]);
-
-  const dragLeft = (dx: number) => {
-    setLeftWidth((w) => {
-      const winW = window.innerWidth;
-      const maxLeft = Math.max(MIN_LEFT, winW - rightWidth - MIN_CENTER);
-      return Math.max(MIN_LEFT, Math.min(maxLeft, w + dx));
-    });
-  };
-  const dragRight = (dx: number) => {
-    setRightWidth((w) => {
-      const winW = window.innerWidth;
-      const maxRight = Math.max(MIN_RIGHT, winW - leftWidth - MIN_CENTER);
-      return Math.max(MIN_RIGHT, Math.min(maxRight, w - dx));
-    });
-  };
-
-  useEffect(() => { api.listScaffolds().then(setScaffolds).catch(() => {}); }, [setScaffolds]);
+  const selected = useMemo(() => rows.find((row) => row.path === selectedPath) ?? result?.root ?? null, [result, rows, selectedPath]);
+  const checked = useMemo(() => selectionStats(rows, checkedPaths), [checkedPaths, rows]);
+  const selectedRows = useMemo(() => rows.filter((row) => checkedPaths.has(row.path) && !row.protected), [checkedPaths, rows]);
 
   useEffect(() => {
-    if (!isTauri) return;
-    const unlisten = listen<{ files_seen: number; bytes_seen: number; current_path: string }>(
-      'scan-progress',
-      (e) => setScanProgress({ files: e.payload.files_seen, bytes: e.payload.bytes_seen, path: e.payload.current_path }),
-    );
-    return () => { unlisten.then((u) => u()); };
+    if (demo) return;
+    api.getAdvisorSettings()
+      .then((settings) => {
+        setAiConfigured(settings.configured);
+        setAdvice(settings.configured ? { kind: 'idle' } : { kind: 'unconfigured' });
+      })
+      .catch(() => setAdvice({ kind: 'unconfigured' }));
   }, []);
 
   useEffect(() => {
     if (!isTauri) return;
-    const unlisten = listen<ScanStatsEvent>('scan-stats', (e) => {
-      lastBackendStats.current = e.payload;
-    });
-    return () => { unlisten.then((u) => u()); };
+    const progressListener = listen<ScanProgressEvent>('scan-progress', (event) => setProgress(event.payload));
+    const statsListener = listen<ScanStatsEvent>('scan-stats', (event) => { lastStats.current = event.payload; });
+    return () => { progressListener.then((unlisten) => unlisten()); statsListener.then((unlisten) => unlisten()); };
   }, []);
+
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(async () => {
+      if (demo) {
+        const normalized = query.trim().toLocaleLowerCase();
+        setRows(normalized ? DEMO_DIRECTORIES.filter((row) => `${row.name} ${row.path}`.toLocaleLowerCase().includes(normalized)) : DEMO_DIRECTORIES);
+        return;
+      }
+      try {
+        const page = await api.listDirectories(query.trim() ? null : result.root.path, query, 0, 500);
+        setRows(page.items);
+      } catch (loadError) {
+        setError(`读取目录索引失败：${String(loadError)}`);
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query, result]);
 
   const pickDirectory = async () => {
     if (!isTauri) {
-      const p = window.prompt('浏览器预览模式：输入一个路径（任意值都可以）', 'C:\\');
-      if (p) setPickedPath(p);
+      const value = window.prompt('开发预览：输入一个目录路径', pickedPath || 'C:\\');
+      if (value) setPickedPath(value);
       return;
     }
     const picked = await open({ directory: true, multiple: false });
     if (typeof picked === 'string') setPickedPath(picked);
   };
 
-  const scan = async () => {
-    if (!pickedPath) return;
-    setErr(null); setScanning(true); setScanProgress(null); setScanTotalBytes(null); setDiag(null);
-    lastBackendStats.current = null;
-    if (isTauri) {
-      if (isDriveRoot(pickedPath)) {
-        // Drive root: ask the OS for used bytes — instant, exact.
-        api.volumeInfo(pickedPath)
-          .then((info) => { if (info) setScanTotalBytes(info.used_bytes); })
-          .catch(() => {});
-      }
+  const updateVolume = async (path: string, scanResult: ScanResult) => {
+    const info = await api.volumeInfo(path).catch(() => null);
+    if (info) {
+      setVolume({ total: info.total_bytes, used: info.used_bytes, free: info.free_bytes, reclaimable: checked.bytes });
+    } else {
+      setVolume({ total: scanResult.root.size, used: scanResult.root.size, free: 0, reclaimable: checked.bytes });
     }
-    const tTotal0 = performance.now();
+  };
+
+  const scan = async () => {
+    if (!pickedPath) { await pickDirectory(); return; }
+    if (demo) {
+      setStatus('scanning'); setProgress({ files_seen: 284_100, bytes_seen: 127 * 1024 ** 3, current_path: 'C:\\Users\\alex\\AppData' });
+      window.setTimeout(() => { setStatus('complete'); setProgress(null); setElapsedMs(842); setNotice(null); }, 480);
+      return;
+    }
+    setStatus('scanning'); setError(null); setNotice(null); setProgress(null); setElapsedMs(null); setCompatibility(null); lastStats.current = null;
+    const started = performance.now();
     try {
-      const tScan0 = performance.now();
-      const result = await api.scan(pickedPath);
-      const tScan1 = performance.now();
-
-      const tSet0 = performance.now();
-      const toNode = (summary: DirectorySummary): Node => ({
-        name: summary.name,
-        path: summary.path,
-        is_dir: true,
-        size: summary.size,
-        file_count: summary.file_count,
-        children: [],
-        scaffold_id: summary.scaffold_id,
-        top_extensions: summary.top_extensions,
-      });
-      const node: Node = {
-        ...toNode(result.root),
-        children: result.page.items.map(toNode),
-      };
-      setRoot(node);
-      select(node.path);
-      const tSet1 = performance.now();
-
-      const totalMs = tSet1 - tTotal0;
-      // Cast through the ref accessor: TS narrows `.current` to the last
-      // assignment it sees in this flow (the `= null` reset earlier), missing
-      // the listener's assignment from another effect.
-      const backend = (lastBackendStats.current as unknown) as ScanStatsEvent | null;
-      const ipcMs: number | null =
-        backend !== null ? Math.max(0, (tScan1 - tScan0) - backend.cmd_total_ms) : null;
-      const next: ScanDiag = {
-        backend,
-        ipcMs,
-        scanCallMs: tScan1 - tScan0,
-        setRootMs: tSet1 - tSet0,
-        totalMs,
-      };
-      setDiag(next);
-      // eslint-disable-next-line no-console
-      console.log('[pinkbin.diag]', {
-        backend,
-        scanCallMs: next.scanCallMs.toFixed(1),
-        ipcMs: ipcMs?.toFixed(1) ?? null,
-        setRootMs: next.setRootMs.toFixed(1),
-        totalMs: totalMs.toFixed(1),
-      });
-    } catch (e) {
-      setErr(String(e));
+      const next = await api.scan(pickedPath);
+      const measured = performance.now() - started;
+      setResult(next); setRows(next.page.items); setSelectedPath(next.page.items[0]?.path ?? next.root.path); setCheckedPaths(new Set()); setQuery('');
+      const backendStats = lastStats.current as unknown as ScanStatsEvent | null;
+      setElapsedMs(backendStats?.cmd_total_ms ?? measured);
+      if (backendStats?.mode === 'walkdir') setCompatibility(backendStats.fallback_reason ?? 'MFT 快速扫描不可用');
+      await updateVolume(pickedPath, next);
+      setStatus('complete');
+    } catch (scanError) {
+      setError(String(scanError)); setStatus('error');
     } finally {
-      setScanning(false);
+      setProgress(null);
+    }
+  };
+
+  const cancelScan = async () => {
+    const cancelled = await api.cancelScan().catch(() => false);
+    if (cancelled) setNotice({ tone: 'warning', text: '正在取消扫描，请稍候…' });
+  };
+
+  const toggleRow = (row: DirectorySummary) => setCheckedPaths((current) => toggleSelection(current, row));
+  const toggleAll = () => {
+    const selectable = rows.filter((row) => !row.protected);
+    const shouldClear = selectable.length > 0 && selectable.every((row) => checkedPaths.has(row.path));
+    setCheckedPaths((current) => {
+      const next = new Set(current);
+      for (const row of selectable) shouldClear ? next.delete(row.path) : next.add(row.path);
+      return next;
+    });
+  };
+
+  const analyze = async (_question: string) => {
+    if (!selected || !aiConfigured) { setAdvice({ kind: 'unconfigured' }); return; }
+    if (demo) { setAdvice({ kind: 'loading' }); window.setTimeout(() => setAdvice({ kind: 'ready', response: DEMO_ADVICE }), 520); return; }
+    setAdvice({ kind: 'loading' });
+    try {
+      const response = await api.advise({
+        path: selected.path,
+        size_bytes: selected.size,
+        file_count: selected.file_count,
+        top_extensions: selected.top_extensions.map((item) => ({ ext: item.ext, share: selected.size ? item.bytes / selected.size : 0 })),
+        sample_paths: [],
+        neighbors: [],
+        scaffold_hint: selected.scaffold_id,
+      });
+      setAdvice({ kind: 'ready', response });
+    } catch (adviceError) {
+      setAdvice({ kind: 'error', message: String(adviceError) });
+    }
+  };
+
+  const executeCleanup = async () => {
+    if (selectedRows.length === 0) return;
+    setCleanupBusy(true); setNotice(null);
+    try {
+      const report = await api.execute({ action: 'recycle', paths: selectedRows.map((row) => row.path), reason: 'V2 reviewed cleanup' }, false);
+      const successes = report.results.filter((item) => item.success).length;
+      setPreviewOpen(false); setCheckedPaths(new Set());
+      setNotice({ tone: successes === selectedRows.length ? 'success' : 'warning', text: successes === selectedRows.length ? `已将 ${successes} 个目录移入回收站，可在回收站恢复。操作 ID：${report.operation_id}` : `清理部分完成：成功 ${successes} 个，操作 ID：${report.operation_id}。请检查未完成项目。` });
+      if (!demo && result) await scan();
+    } catch (cleanupError) {
+      setNotice({ tone: 'warning', text: `清理未完成：${String(cleanupError)}` });
+    } finally {
+      setCleanupBusy(false);
     }
   };
 
   return (
-    <div className="app">
-      <header>
-        <span className="brand"><Logo size={22} /> Pinkbin</span>
-        <button className="ghost" onClick={pickDirectory}>
-          <Folder size={14} /> {pickedPath || '选择磁盘或文件夹'}
-        </button>
-        <button className="primary" onClick={scan} disabled={!pickedPath || scanning}>
-          <ScanLine size={14} /> {scanning ? '扫描中…' : '扫描'}
-        </button>
-        <div className="grow" />
-        <span className="muted small">
-          {root ? `${formatBytes(root.size)} · ${root.file_count.toLocaleString()} 文件` : '未扫描'}
-        </span>
-        <button
-          className={'ghost icon settings-btn' + (advisorTag ? ' bound' : '')}
-          onClick={() => setShowSettings(true)}
-          title={advisorTag ? `已绑定 ${advisorTag.provider} · 点开管理` : 'AI 还没配置 · 点开设置'}
-        >
-          <SettingsIcon size={16} />
-          {advisorTag && <span className="settings-dot" />}
-        </button>
-        {advisorTag && (
-          <span className="provider-pill" title="当前 AI 提供商">
-            {advisorTag.provider}
-          </span>
-        )}
-      </header>
+    <div className={`v2-app${checked.count > 0 ? ' has-cleanup' : ''}`}>
+      <Toolbar
+        pickedPath={pickedPath}
+        query={query}
+        status={status}
+        elapsedMs={elapsedMs}
+        onPick={pickDirectory}
+        onQuery={setQuery}
+        onScan={scan}
+        onCancel={cancelScan}
+        onSettings={() => setShowSettings(true)}
+      />
 
-      {scanning && (
-        <div className="scan-bar">
-          <div
-            className={'scan-bar-fill' + (scanTotalBytes && scanProgress ? ' determinate' : ' indeterminate')}
-            style={
-              scanTotalBytes && scanProgress
-                ? { width: `${Math.min(99, (scanProgress.bytes / scanTotalBytes) * 100)}%` }
-                : undefined
-            }
-          />
-          <div className="scan-bar-label">
-            {scanProgress
-              ? `${scanProgress.files.toLocaleString()} 个文件 · ${formatBytes(scanTotalBytes ? Math.min(scanProgress.bytes, scanTotalBytes) : scanProgress.bytes)}${scanTotalBytes ? ` / ${formatBytes(scanTotalBytes)}` : ''}`
-              : '准备扫描…'}
-          </div>
-        </div>
-      )}
-      {diag && !scanning && <DiagnosticsBar diag={diag} />}
-      {err && <div className="banner error">{err}</div>}
+      <DiskSummary result={result} volume={volume} reclaimable={checked.bytes} compatibility={compatibility} />
 
-      <main style={{ gridTemplateColumns: `${leftWidth}px 4px 1fr 4px ${rightWidth}px` }}>
-        <aside className="left">
-          {root ? <TreeView root={root} selectedPath={selectedPath} onSelect={select} /> : <EmptyLeft />}
-        </aside>
+      {status === 'scanning' && <ScanBanner progress={progress} onCancel={cancelScan} />}
+      {status === 'error' && <div className="app-banner error"><span>扫描失败：{error}</span><button onClick={scan}>重试</button></div>}
+      {notice && <div className={`app-banner ${notice.tone}`}><span>{notice.text}</span><button aria-label="关闭提示" onClick={() => setNotice(null)}><X size={15} /></button></div>}
 
-        <Splitter onDrag={dragLeft} onDoubleClick={() => setLeftWidth(DEFAULT_LEFT)} />
-
-        <section className="center">
-          <ChatPanel />
-        </section>
-
-        <Splitter onDrag={dragRight} onDoubleClick={() => setRightWidth(DEFAULT_RIGHT)} />
-
-        <aside className="right">
-          <ErrorBoundary fallbackLabel="Studio 面板渲染失败">
-            <Studio />
-          </ErrorBoundary>
-        </aside>
+      <main className="workspace">
+        <DirectoryTable
+          rows={rows}
+          total={query ? rows.length : result?.page.total ?? rows.length}
+          rootSize={result?.root.size ?? 0}
+          selectedPath={selectedPath}
+          checkedPaths={checkedPaths}
+          onSelect={(row) => setSelectedPath(row.path)}
+          onToggle={toggleRow}
+          onToggleAll={toggleAll}
+          onReveal={(path) => api.revealInExplorer(path).catch((revealError) => setError(String(revealError)))}
+        />
+        <Inspector
+          key={selected?.path ?? 'empty'}
+          selected={selected}
+          checked={Boolean(selected && checkedPaths.has(selected.path))}
+          initialTab={demo ? 'ai' : 'details'}
+          advice={advice}
+          onAdd={toggleRow}
+          onReveal={(path) => api.revealInExplorer(path).catch((revealError) => setError(String(revealError)))}
+          onAnalyze={analyze}
+          onOpenSettings={() => setShowSettings(true)}
+        />
       </main>
 
-      <footer>
-        <span>Pinkbin v0.1.1 · {scaffolds.length} 个脚本</span>
-        <span>{root?.path ?? '还没扫描'}</span>
-      </footer>
+      <CleanupBar count={checked.count} bytes={checked.bytes} busy={cleanupBusy} onClear={() => setCheckedPaths(new Set())} onPreview={() => setPreviewOpen(true)} />
 
-      {showSettings && <Settings onClose={() => { setShowSettings(false); refreshAdvisorTag(); }} />}
+      {showSettings && <Settings onClose={() => setShowSettings(false)} onSaved={(configured) => { setAiConfigured(configured); setAdvice(configured ? { kind: 'idle' } : { kind: 'unconfigured' }); }} />}
+      {previewOpen && <CleanupPreview rows={selectedRows} bytes={checked.bytes} busy={cleanupBusy} onCancel={() => setPreviewOpen(false)} onConfirm={executeCleanup} />}
     </div>
   );
 }
 
-function EmptyLeft() {
+function Toolbar({ pickedPath, query, status, elapsedMs, onPick, onQuery, onScan, onCancel, onSettings }: {
+  pickedPath: string; query: string; status: ScanStatus; elapsedMs: number | null;
+  onPick: () => void; onQuery: (value: string) => void; onScan: () => void; onCancel: () => void; onSettings: () => void;
+}) {
+  const windowAction = (action: 'minimize' | 'maximize' | 'close') => {
+    if (!isTauri) return;
+    const appWindow = getCurrentWindow();
+    if (action === 'minimize') void appWindow.minimize();
+    if (action === 'maximize') void appWindow.toggleMaximize();
+    if (action === 'close') void appWindow.close();
+  };
   return (
-    <div className="empty">
-      <div className="empty-title">还没扫描</div>
-      <div className="empty-sub">在顶栏选一个文件夹，然后点「扫描」。<br />扫完之后，左侧会列出每个文件夹和文件。</div>
-    </div>
+    <header className="toolbar" data-tauri-drag-region>
+      <div className="brand-lockup" data-tauri-drag-region><span className="app-icon"><HardDrive size={18} /></span><strong>{PROJECT_NAME}</strong></div>
+      <button className="path-picker" onClick={onPick} title={pickedPath || '选择磁盘或目录'}><HardDrive size={15} /><span>{pickedPath || '选择磁盘或目录'}</span><ChevronDown size={14} /></button>
+      <button className="scan-button" onClick={status === 'scanning' ? onCancel : onScan}>{status === 'scanning' ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}{status === 'scanning' ? '取消扫描' : pickedPath ? '重新扫描' : '开始扫描'}</button>
+      <label className="search-field"><Search size={15} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="搜索目录或路径" aria-label="搜索目录或路径" /></label>
+      <div className={`scan-status ${status}`}><span />{status === 'complete' ? `扫描完成 · ${elapsedMs ? `${(elapsedMs / 1000).toFixed(2)} 秒` : '耗时未知'}` : status === 'scanning' ? '正在扫描' : status === 'error' ? '扫描失败' : '等待扫描'}</div>
+      <button className="icon-button toolbar-settings" onClick={onSettings} aria-label="AI 设置"><SettingsIcon size={17} /></button>
+      <div className="window-controls" aria-label="窗口控制">
+        <button onClick={() => windowAction('minimize')} aria-label="最小化"><Minus size={15} /></button>
+        <button onClick={() => windowAction('maximize')} aria-label="最大化"><Maximize2 size={13} /></button>
+        <button className="window-close" onClick={() => windowAction('close')} aria-label="关闭"><X size={16} /></button>
+      </div>
+    </header>
   );
 }
 
-function fmtMs(ms: number | null | undefined): string {
-  if (ms == null) return '—';
-  if (ms < 1000) return `${ms.toFixed(0)}ms`;
-  return `${(ms / 1000).toFixed(2)}s`;
+function DiskSummary({ result, volume, reclaimable, compatibility }: { result: ScanResult | null; volume: Volume | null; reclaimable: number; compatibility: string | null }) {
+  const usedPercent = volume?.total ? volume.used / volume.total * 100 : 0;
+  return (
+    <section className="disk-summary" aria-label="磁盘摘要">
+      <div className="disk-name"><span className="drive-icon"><HardDrive size={19} /></span><div><strong>{result?.root.name ?? '尚未选择磁盘'}</strong><span>{result?.root.path ?? '选择一个磁盘或目录开始'}</span></div></div>
+      <div className="capacity-block"><div><span>已用 {volume ? formatBytes(volume.used) : '—'} / {volume ? formatBytes(volume.total) : '—'}</span><strong>{volume ? `${usedPercent.toFixed(0)}%` : '—'}</strong></div><div className="capacity-track"><i style={{ width: `${usedPercent}%` }} /></div></div>
+      <div className="summary-facts"><div><span>剩余空间</span><strong>{volume ? formatBytes(volume.free) : '—'}</strong></div><div><span>可处理空间</span><strong>{formatBytes(reclaimable || volume?.reclaimable || 0)}</strong></div><div><span>已扫描项目</span><strong>{result ? formatCount(result.root.file_count) : '—'}</strong></div></div>
+      {compatibility && <span className="compatibility-badge" title={compatibility}>兼容模式</span>}
+    </section>
+  );
 }
 
-function DiagnosticsBar({ diag }: { diag: ScanDiag }) {
-  const b = diag.backend;
-  const parts: string[] = [];
-  if (b) {
-    parts.push(`mode=${b.mode}`);
-    if (b.mft_attempted) parts.push(`mft=${b.mft_succeeded ? 'ok' : 'fail'}/${fmtMs(b.mft_ms)}`);
-    if (b.mode === 'walkdir') {
-      parts.push(`walk=${fmtMs(b.walk_ms)}`);
-      parts.push(`build_tree=${fmtMs(b.build_tree_ms)}`);
-      parts.push(`dirs=${b.dirs_in_acc.toLocaleString()}`);
-    }
-    parts.push(`scanner=${fmtMs(b.scanner_total_ms)}`);
-    parts.push(`tag=${fmtMs(b.tag_ms)}`);
-  }
-  parts.push(`ipc=${fmtMs(diag.ipcMs)}`);
-  parts.push(`setRoot=${fmtMs(diag.setRootMs)}`);
-  parts.push(`total=${fmtMs(diag.totalMs)}`);
+function ScanBanner({ progress, onCancel }: { progress: ScanProgressEvent | null; onCancel: () => void }) {
+  return <div className="scan-banner"><div><LoaderCircle className="spin" size={17} /><span>{progress ? `正在扫描 ${formatCount(progress.files_seen)} 个项目 · ${formatBytes(progress.bytes_seen)}` : '正在准备扫描…'}</span><code title={progress?.current_path}>{progress?.current_path}</code></div><button onClick={onCancel}>取消</button></div>;
+}
+
+function CleanupPreview({ rows, bytes, busy, onCancel, onConfirm }: { rows: DirectorySummary[]; bytes: number; busy: boolean; onCancel: () => void; onConfirm: () => void }) {
   return (
-    <div className="diag-bar" title="扫描各阶段耗时 — localStorage 开关：pinkbin.hideStudio">
-      <span className="diag-label">诊断</span>
-      <span className="diag-stats">{parts.join(' · ')}</span>
+    <div className="modal-backdrop" role="presentation">
+      <section className="cleanup-modal" role="dialog" aria-modal="true" aria-labelledby="cleanup-title">
+        <header className="modal-titlebar"><div><span className="modal-mark trash"><Trash2 size={18} /></span><div><h2 id="cleanup-title">确认清理范围</h2><p>所有项目将移入 Windows 回收站</p></div></div><button className="icon-button subtle" onClick={onCancel} aria-label="关闭"><X size={18} /></button></header>
+        <div className="cleanup-preview-list">{rows.map((row) => <div key={row.path}><span><strong>{row.name}</strong><small title={row.path}>{row.path}</small></span><b>{formatBytes(row.size)}</b></div>)}</div>
+        <div className="preview-total"><span>预计释放 {rows.length} 个目录</span><strong>{formatBytes(bytes)}</strong></div>
+        <p className="preview-warning">执行前后端会再次检查受保护路径。移入回收站后可手动恢复；若单项失败，其余结果会单独记录。</p>
+        <footer className="modal-actions"><div className="action-spacer" /><button className="secondary-button" onClick={onCancel} disabled={busy}>取消</button><button className="primary-button danger-action" onClick={onConfirm} disabled={busy}>{busy ? '正在处理…' : '移至回收站'}</button></footer>
+      </section>
     </div>
   );
 }

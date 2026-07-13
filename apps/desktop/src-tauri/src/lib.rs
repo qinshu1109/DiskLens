@@ -1,12 +1,20 @@
+mod advisor_settings;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use advisor_settings::{
+    load_settings, read_api_key, save_settings, validate as validate_advisor_settings,
+    AdvisorSettings, AdvisorSettingsInput, WindowsCredentialStore,
+};
 use include_dir::{include_dir, Dir};
-use pinkbin_advisor::{advise as advise_provider, AdvisorRequest, AdvisorResponse, Provider};
-use pinkbin_executor::{execute, Plan, UndoEntry};
+use pinkbin_advisor::{advise_with_options, AdvisorRequest, AdvisorResponse, Provider};
+use pinkbin_executor::{
+    execute_report, ExecutionReport, Plan, ProtectedPath, ProtectionPolicy, UndoEntry,
+};
 use pinkbin_scaffold::{
     compile_all, detect_compiled, detect_for, expand_env, load_dir, parse_toml, CompiledScaffold,
     RecycleGranularity, Scaffold,
@@ -32,8 +40,69 @@ struct AppState {
     advisor: Mutex<Option<Provider>>,
     scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
     scan_index: Mutex<Option<ScanIndex>>,
+    protection: ProtectionPolicy,
+    advisor_settings_path: PathBuf,
     quarantine_root: PathBuf,
     undo_log: PathBuf,
+}
+
+fn desktop_protection_policy() -> ProtectionPolicy {
+    let mut rules = Vec::new();
+    let mut add_env = |name: &str, descendants: bool, reason: &str| {
+        if let Some(path) = std::env::var_os(name).filter(|value| !value.is_empty()) {
+            let rule = if descendants {
+                ProtectedPath::subtree(PathBuf::from(path), reason)
+            } else {
+                ProtectedPath::exact(PathBuf::from(path), reason)
+            };
+            rules.push(rule);
+        }
+    };
+
+    add_env("SystemRoot", true, "Windows 系统目录");
+    add_env("ProgramFiles", true, "应用安装目录");
+    add_env("ProgramFiles(x86)", true, "32 位应用安装目录");
+    add_env("ProgramData", true, "系统级应用数据目录");
+    add_env("USERPROFILE", false, "当前用户根目录");
+
+    if let Some(system_drive) = std::env::var_os("SystemDrive") {
+        let drive = PathBuf::from(system_drive);
+        rules.push(ProtectedPath::exact(
+            drive.join("Users"),
+            "Windows 用户数据根目录",
+        ));
+        rules.push(ProtectedPath::subtree(
+            drive.join("System Volume Information"),
+            "系统卷信息目录",
+        ));
+        rules.push(ProtectedPath::subtree(
+            drive.join("$Recycle.Bin"),
+            "Windows 回收站目录",
+        ));
+    }
+
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        rules.push(ProtectedPath::subtree(
+            PathBuf::from(app_data).join("Microsoft/Windows/Start Menu/Programs/Startup"),
+            "当前用户启动目录",
+        ));
+    }
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        rules.push(ProtectedPath::subtree(
+            PathBuf::from(program_data).join("Microsoft/Windows/Start Menu/Programs/Startup"),
+            "系统启动目录",
+        ));
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(parent) = executable.parent() {
+            rules.push(ProtectedPath::subtree(parent, "Pinkbin 安装目录"));
+        }
+    }
+    if let Some(repository) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3) {
+        rules.push(ProtectedPath::subtree(repository, "Pinkbin 源码仓库"));
+    }
+
+    ProtectionPolicy::new(rules)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -51,8 +120,9 @@ struct DirectorySummary {
     protection_reason: Option<String>,
 }
 
-impl From<&Node> for DirectorySummary {
-    fn from(node: &Node) -> Self {
+impl DirectorySummary {
+    fn from_node(node: &Node, protection: &ProtectionPolicy) -> Self {
+        let protection_reason = protection.protection_reason(Path::new(&node.path));
         Self {
             name: node.name.clone(),
             path: node.path.clone(),
@@ -67,8 +137,8 @@ impl From<&Node> for DirectorySummary {
                 .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs()),
             related_application: node.scaffold_id.clone(),
-            protected: false,
-            protection_reason: None,
+            protected: protection_reason.is_some(),
+            protection_reason,
         }
     }
 }
@@ -95,14 +165,15 @@ struct ScanIndex {
 }
 
 impl ScanIndex {
-    fn from_node(root: Node) -> Self {
+    fn from_node(root: Node, protection: &ProtectionPolicy) -> Self {
         fn visit(
             node: Node,
             parent: Option<&str>,
+            protection: &ProtectionPolicy,
             children_by_parent: &mut HashMap<String, Vec<DirectorySummary>>,
             all: &mut Vec<DirectorySummary>,
         ) -> DirectorySummary {
-            let summary = DirectorySummary::from(&node);
+            let summary = DirectorySummary::from_node(&node, protection);
             if let Some(parent) = parent {
                 children_by_parent
                     .entry(parent.to_string())
@@ -111,14 +182,20 @@ impl ScanIndex {
                 all.push(summary.clone());
             }
             for child in node.children.into_iter().filter(|child| child.is_dir) {
-                visit(child, Some(&summary.path), children_by_parent, all);
+                visit(
+                    child,
+                    Some(&summary.path),
+                    protection,
+                    children_by_parent,
+                    all,
+                );
             }
             summary
         }
 
         let mut children_by_parent = HashMap::new();
         let mut all = Vec::new();
-        let root = visit(root, None, &mut children_by_parent, &mut all);
+        let root = visit(root, None, protection, &mut children_by_parent, &mut all);
         Self {
             root,
             children_by_parent,
@@ -267,7 +344,7 @@ async fn scan_path(
                 "scan-stats",
                 &ScanStatsEvent::from((cmd_ms, tag_ms, &stats)),
             );
-            let index = ScanIndex::from_node(node);
+            let index = ScanIndex::from_node(node, &state.protection);
             let response = index.initial_result();
             *state.scan_index.lock().unwrap() = Some(index);
             Ok(response)
@@ -849,29 +926,30 @@ async fn execute_scope(
         return Ok(Vec::new());
     }
 
-    // Directory granularity is locked to Recycle regardless of scope.mode —
-    // an entire directory removal is high cost to undo (rebuild conda env =
-    // minutes to hours, project node_modules = redownload everything),
-    // recoverability via Recycle Bin is non-negotiable. File granularity
-    // honors the scope's declared mode (recycle/quarantine/delete) as before.
-    let action = match (granularity, scope.mode) {
-        (RecycleGranularity::Directory, _) => pinkbin_executor::Action::Recycle,
-        (RecycleGranularity::File, pinkbin_scaffold::Mode::Recycle) => {
-            pinkbin_executor::Action::Recycle
-        }
-        (RecycleGranularity::File, pinkbin_scaffold::Mode::Quarantine) => {
-            pinkbin_executor::Action::Quarantine
-        }
-        (RecycleGranularity::File, pinkbin_scaffold::Mode::Delete) => {
-            pinkbin_executor::Action::Delete
-        }
-    };
+    // Desktop cleanup always uses the Windows Recycle Bin. Scaffold modes are
+    // retained as metadata for backward compatibility, never as permission for
+    // permanent deletion.
+    let action = pinkbin_executor::Action::Recycle;
     let plan = Plan {
         action,
         paths: matched,
         reason: format!("Pinkbin scaffold {}/{} (Studio)", scaffold.id, scope.id),
     };
-    execute(&plan, dry_run, &state.undo_log, &state.quarantine_root).map_err(|e| e.to_string())
+    execute_report(
+        &plan,
+        dry_run,
+        &state.undo_log,
+        &state.quarantine_root,
+        &state.protection,
+    )
+    .map(|report| {
+        report
+            .results
+            .into_iter()
+            .filter_map(|result| result.entry)
+            .collect()
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Per-env metadata for the conda card's env list. `last_active_ts` is the
@@ -1006,9 +1084,16 @@ async fn advise(
         .unwrap()
         .clone()
         .ok_or_else(|| "advisor not configured — open Settings".to_string())?;
-    advise_provider(&provider, &req)
-        .await
-        .map_err(|e| e.to_string())
+    let settings = load_settings(&state.advisor_settings_path, &WindowsCredentialStore)
+        .map_err(|error| error.to_string())?;
+    advise_with_options(
+        &provider,
+        &req,
+        settings.style,
+        Duration::from_secs(settings.timeout_seconds),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1070,8 +1155,15 @@ fn execute_plan(
     state: State<'_, AppState>,
     plan: Plan,
     dry_run: bool,
-) -> Result<Vec<UndoEntry>, String> {
-    execute(&plan, dry_run, &state.undo_log, &state.quarantine_root).map_err(|e| e.to_string())
+) -> Result<ExecutionReport, String> {
+    execute_report(
+        &plan,
+        dry_run,
+        &state.undo_log,
+        &state.quarantine_root,
+        &state.protection,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Inspect the Steam install (registry + default paths). Returns a full
@@ -1449,6 +1541,64 @@ fn set_advisor(
     Ok(())
 }
 
+#[tauri::command]
+fn get_advisor_settings(state: State<'_, AppState>) -> Result<AdvisorSettings, String> {
+    load_settings(&state.advisor_settings_path, &WindowsCredentialStore)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn save_advisor_settings(
+    state: State<'_, AppState>,
+    settings: AdvisorSettingsInput,
+) -> Result<AdvisorSettings, String> {
+    let saved = save_settings(
+        &state.advisor_settings_path,
+        &WindowsCredentialStore,
+        settings,
+    )
+    .map_err(|error| error.to_string())?;
+    let api_key = read_api_key(&WindowsCredentialStore).map_err(|error| error.to_string())?;
+    *state.advisor.lock().unwrap() = Some(Provider::OpenAI {
+        api_key,
+        model: saved.model.clone(),
+        base_url: saved.base_url.clone(),
+    });
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn test_advisor(settings: AdvisorSettingsInput) -> Result<(), String> {
+    validate_advisor_settings(&settings).map_err(|error| error.to_string())?;
+    let api_key = match settings.api_key.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => key.to_string(),
+        _ => read_api_key(&WindowsCredentialStore).map_err(|error| error.to_string())?,
+    };
+    let provider = Provider::OpenAI {
+        api_key,
+        model: settings.model.clone(),
+        base_url: settings.base_url.clone(),
+    };
+    let request = AdvisorRequest {
+        path: "C:\\Pinkbin-connection-test".into(),
+        size_bytes: 0,
+        file_count: 0,
+        top_extensions: Vec::new(),
+        sample_paths: Vec::new(),
+        neighbors: Vec::new(),
+        scaffold_hint: None,
+    };
+    advise_with_options(
+        &provider,
+        &request,
+        settings.style,
+        Duration::from_secs(settings.timeout_seconds),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -1471,15 +1621,30 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir).ok();
             let undo_log = data_dir.join("undo.jsonl");
             let quarantine_root = data_dir.join("quarantine");
+            let advisor_settings_path = data_dir.join("advisor-settings.json");
+            let advisor = load_settings(&advisor_settings_path, &WindowsCredentialStore)
+                .ok()
+                .filter(|settings| settings.configured)
+                .and_then(|settings| {
+                    read_api_key(&WindowsCredentialStore)
+                        .ok()
+                        .map(|api_key| Provider::OpenAI {
+                            api_key,
+                            model: settings.model,
+                            base_url: settings.base_url,
+                        })
+                });
 
             let scaffolds = load_all_scaffolds(app.handle());
             tracing::info!("loaded {} scaffolds", scaffolds.len());
 
             app.manage(AppState {
                 scaffolds: Mutex::new(scaffolds),
-                advisor: Mutex::new(None),
+                advisor: Mutex::new(advisor),
                 scan_cancel: Mutex::new(None),
                 scan_index: Mutex::new(None),
+                protection: desktop_protection_policy(),
+                advisor_settings_path,
                 quarantine_root,
                 undo_log,
             });
@@ -1499,6 +1664,9 @@ pub fn run() {
             reveal_in_explorer,
             execute_plan,
             set_advisor,
+            get_advisor_settings,
+            save_advisor_settings,
+            test_advisor,
             volume_info,
             list_steam_games,
             list_steam_workshop_items,
@@ -1689,7 +1857,7 @@ mod tests {
             scaffold_id: None,
             top_extensions: Vec::new(),
         };
-        let index = ScanIndex::from_node(root);
+        let index = ScanIndex::from_node(root, &ProtectionPolicy::default());
 
         let first = index.page(Some("C:\\"), "", 0, 2);
         assert_eq!(first.total, 3);

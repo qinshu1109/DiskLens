@@ -58,6 +58,14 @@ pub enum Provider {
     },
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdviceStyle {
+    Conservative,
+    Balanced,
+    Aggressive,
+}
+
 const SYSTEM: &str = r#"You are Pinkbin's local file advisor. Given a folder's metadata, decide what it is and whether it can be cleaned. Reply in strict JSON ONLY, matching this schema exactly:
 
 {
@@ -65,7 +73,7 @@ const SYSTEM: &str = r#"You are Pinkbin's local file advisor. Given a folder's m
   "category": "browser_cache|app_cache|package_cache|build_artifact|game_data|user_content|system|model_weights|unknown",
   "safe_to_delete": true|false,
   "risk": "low|medium|high",
-  "action": "keep|recycle|delete|custom",
+  "action": "keep|recycle|custom",
   "reasoning": "short string, one sentence",
   "needs_inspection": true|false,
   "suggested_scaffold": "string or null"
@@ -78,10 +86,31 @@ Rules:
 - Do not include any prose outside the JSON object."#;
 
 pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result<AdvisorResponse> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+    advise_with_options(
+        provider,
+        req,
+        AdviceStyle::Conservative,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+}
+
+pub async fn advise_with_options(
+    provider: &Provider,
+    req: &AdvisorRequest,
+    style: AdviceStyle,
+    timeout: std::time::Duration,
+) -> anyhow::Result<AdvisorResponse> {
+    let client = reqwest::Client::builder().timeout(timeout).build()?;
     let user_prompt = serde_json::to_string_pretty(req)?;
+    let style_prompt = match style {
+        AdviceStyle::Conservative => "Style: conservative. Prefer keeping data when uncertain.",
+        AdviceStyle::Balanced => "Style: balanced. Separate renewable cache from user data.",
+        AdviceStyle::Aggressive => {
+            "Style: aggressive about renewable cache, but never relax system or user-data safety."
+        }
+    };
+    let system_prompt = format!("{SYSTEM}\n\n{style_prompt}");
 
     let raw = match provider {
         Provider::OpenAI {
@@ -93,7 +122,7 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
                 "model": model,
                 "response_format": { "type": "json_object" },
                 "messages": [
-                    { "role": "system", "content": SYSTEM },
+                    { "role": "system", "content": system_prompt },
                     { "role": "user",   "content": user_prompt }
                 ]
             });
@@ -105,7 +134,8 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
                 .bearer_auth(api_key)
                 .json(&body)
                 .send()
-                .await?
+                .await
+                .map_err(request_error)?
                 .error_for_status()?;
             let v: serde_json::Value = r.json().await?;
             v["choices"][0]["message"]["content"]
@@ -121,7 +151,7 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
             let body = serde_json::json!({
                 "model": model,
                 "max_tokens": 2048,
-                "system": SYSTEM,
+                "system": system_prompt,
                 "messages": [{ "role": "user", "content": user_prompt }]
             });
             let r = client
@@ -130,7 +160,8 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
                 .send()
-                .await?
+                .await
+                .map_err(request_error)?
                 .error_for_status()?;
             let v: serde_json::Value = r.json().await?;
             // extended-thinking 模型先返 {type:"thinking",...} 再返 {type:"text",...},
@@ -163,7 +194,7 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
             base_url,
         } => {
             let body = serde_json::json!({
-                "systemInstruction": { "parts": [{ "text": SYSTEM }] },
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
                 "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
                 "generationConfig": {
                     "responseMimeType": "application/json",
@@ -180,7 +211,8 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
                 .post(url)
                 .json(&body)
                 .send()
-                .await?
+                .await
+                .map_err(request_error)?
                 .error_for_status()?;
             let v: serde_json::Value = r.json().await?;
             v["candidates"][0]["content"]["parts"][0]["text"]
@@ -196,7 +228,7 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
                 "format": "json",
                 "stream": false,
                 "messages": [
-                    { "role": "system", "content": SYSTEM },
+                    { "role": "system", "content": system_prompt },
                     { "role": "user",   "content": user_prompt }
                 ]
             });
@@ -204,7 +236,8 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
                 .post(format!("{}/api/chat", base_url.trim_end_matches('/')))
                 .json(&body)
                 .send()
-                .await?
+                .await
+                .map_err(request_error)?
                 .error_for_status()?;
             let v: serde_json::Value = r.json().await?;
             v["message"]["content"]
@@ -214,9 +247,72 @@ pub async fn advise(provider: &Provider, req: &AdvisorRequest) -> anyhow::Result
         }
     };
 
-    let parsed: AdvisorResponse =
-        serde_json::from_str(&raw).or_else(|_| serde_json::from_str(strip_codefence(&raw)))?;
-    Ok(parsed)
+    Ok(parse_response(&raw, req))
+}
+
+fn request_error(error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() {
+        anyhow::anyhow!("AI request timed out")
+    } else {
+        error.into()
+    }
+}
+
+pub fn parse_response(raw: &str, req: &AdvisorRequest) -> AdvisorResponse {
+    let parsed = serde_json::from_str(raw)
+        .or_else(|_| serde_json::from_str(strip_codefence(raw)))
+        .unwrap_or_else(|_| AdvisorResponse {
+            what: "AI 返回了非结构化说明".into(),
+            category: "unknown".into(),
+            safe_to_delete: false,
+            risk: "medium".into(),
+            action: "keep".into(),
+            reasoning: raw.trim().chars().take(500).collect(),
+            needs_inspection: true,
+            suggested_scaffold: None,
+        });
+    clamp_response(parsed, req)
+}
+
+fn clamp_response(mut response: AdvisorResponse, req: &AdvisorRequest) -> AdvisorResponse {
+    let path = req.path.replace('/', "\\").to_lowercase();
+    let is_user_content = response.category == "user_content"
+        || [
+            "\\documents",
+            "\\pictures",
+            "\\desktop",
+            "\\music",
+            "\\videos",
+        ]
+        .iter()
+        .any(|segment| path.contains(segment));
+    let is_system = response.category == "system"
+        || path.contains("\\windows")
+        || path.contains("\\program files")
+        || path.contains("\\system volume information")
+        || path.contains("\\$recycle.bin");
+
+    if is_user_content || is_system {
+        response.safe_to_delete = false;
+        response.risk = "high".into();
+        response.action = "keep".into();
+        response.needs_inspection = true;
+    } else {
+        if !matches!(response.risk.as_str(), "low" | "medium" | "high") {
+            response.risk = "medium".into();
+        }
+        if response.action == "delete" {
+            response.action = if response.safe_to_delete {
+                "recycle".into()
+            } else {
+                "keep".into()
+            };
+        }
+        if !response.safe_to_delete {
+            response.action = "keep".into();
+        }
+    }
+    response
 }
 
 fn strip_codefence(s: &str) -> &str {
@@ -224,4 +320,73 @@ fn strip_codefence(s: &str) -> &str {
     let s = s.strip_prefix("```json").unwrap_or(s);
     let s = s.strip_prefix("```").unwrap_or(s);
     s.strip_suffix("```").unwrap_or(s).trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn request(path: &str) -> AdvisorRequest {
+        AdvisorRequest {
+            path: path.into(),
+            size_bytes: 42,
+            file_count: 3,
+            top_extensions: Vec::new(),
+            sample_paths: Vec::new(),
+            neighbors: Vec::new(),
+            scaffold_hint: None,
+        }
+    }
+
+    #[test]
+    fn plain_text_falls_back_to_a_conservative_structured_response() {
+        let response = parse_response("用途暂时不明确，请先人工确认。", &request("C:\\Mystery"));
+
+        assert!(!response.safe_to_delete);
+        assert_eq!(response.action, "keep");
+        assert_eq!(response.risk, "medium");
+        assert!(response.needs_inspection);
+    }
+
+    #[test]
+    fn unsafe_ai_actions_are_clamped_before_returning() {
+        let raw = r#"{
+            "what":"user files","category":"user_content","safe_to_delete":true,
+            "risk":"low","action":"delete","reasoning":"delete all","needs_inspection":false
+        }"#;
+        let response = parse_response(raw, &request("C:\\Users\\alex\\Documents"));
+
+        assert!(!response.safe_to_delete);
+        assert_eq!(response.action, "keep");
+        assert_eq!(response.risk, "high");
+        assert!(response.needs_inspection);
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_timeout_is_enforced() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        let provider = Provider::OpenAI {
+            api_key: "test-only".into(),
+            model: "test".into(),
+            base_url: format!("http://{address}"),
+        };
+
+        let error = advise_with_options(
+            &provider,
+            &request("C:\\Cache"),
+            AdviceStyle::Conservative,
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().to_lowercase().contains("timed out"));
+        server.abort();
+    }
 }

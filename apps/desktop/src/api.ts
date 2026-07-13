@@ -6,8 +6,11 @@ import type {
   Scaffold,
   AdvisorRequest,
   AdvisorResponse,
+  AdvisorSettings,
+  AdvisorSettingsInput,
   Plan,
   UndoEntry,
+  CleanupReport,
   CondaEnv,
   SteamInventory,
   WorkshopItem,
@@ -86,7 +89,7 @@ export const api = {
     isTauri ? invoke<void>('reveal_in_explorer', { path }) : Promise.resolve(),
 
   execute: (plan: Plan, dryRun: boolean) =>
-    isTauri ? invoke<UndoEntry[]>('execute_plan', { plan, dryRun }) : mocks.execute(plan, dryRun),
+    isTauri ? invoke<CleanupReport>('execute_plan', { plan, dryRun }) : mocks.execute(plan, dryRun),
 
   volumeInfo: (path: string) =>
     isTauri
@@ -107,6 +110,27 @@ export const api = {
           baseUrl: baseUrl ?? null,
         })
       : Promise.resolve(),
+
+  getAdvisorSettings: () =>
+    isTauri
+      ? invoke<AdvisorSettings>('get_advisor_settings')
+      : Promise.resolve<AdvisorSettings>({
+          base_url: 'https://api.openai.com/v1',
+          model: 'gpt-4.1-mini',
+          style: 'conservative',
+          timeout_seconds: 30,
+          configured: false,
+        }),
+
+  saveAdvisorSettings: (settings: AdvisorSettingsInput) =>
+    isTauri
+      ? invoke<AdvisorSettings>('save_advisor_settings', { settings })
+      : Promise.resolve<AdvisorSettings>({ ...settings, configured: Boolean(settings.api_key) }),
+
+  testAdvisor: (settings: AdvisorSettingsInput) =>
+    isTauri
+      ? invoke<void>('test_advisor', { settings })
+      : new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
 
   listSteamGames: () =>
     isTauri

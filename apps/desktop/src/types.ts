@@ -93,6 +93,22 @@ export interface AdvisorResponse {
   suggested_scaffold?: string | null;
 }
 
+export interface AdvisorSettings {
+  base_url: string;
+  model: string;
+  style: 'conservative' | 'balanced' | 'aggressive';
+  timeout_seconds: number;
+  configured: boolean;
+}
+
+export interface AdvisorSettingsInput {
+  base_url: string;
+  api_key?: string | null;
+  model: string;
+  style: AdvisorSettings['style'];
+  timeout_seconds: number;
+}
+
 export interface Plan {
   action: 'recycle' | 'quarantine' | 'delete';
   paths: string[];
@@ -100,11 +116,25 @@ export interface Plan {
 }
 
 export interface UndoEntry {
+  operation_id: string;
   timestamp: string;
   action: 'recycle' | 'quarantine' | 'delete';
   source: string;
   destination?: string | null;
   reason: string;
+}
+
+export interface CleanupItemResult {
+  path: string;
+  success: boolean;
+  error?: string | null;
+  entry?: UndoEntry | null;
+}
+
+export interface CleanupReport {
+  operation_id: string;
+  dry_run: boolean;
+  results: CleanupItemResult[];
 }
 
 /// Mirror of Rust's CondaEnv (apps/desktop/src-tauri/src/lib.rs). Returned

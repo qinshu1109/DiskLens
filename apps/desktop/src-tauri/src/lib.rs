@@ -31,8 +31,147 @@ struct AppState {
     scaffolds: Mutex<Vec<Scaffold>>,
     advisor: Mutex<Option<Provider>>,
     scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    scan_index: Mutex<Option<ScanIndex>>,
     quarantine_root: PathBuf,
     undo_log: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DirectorySummary {
+    name: String,
+    path: String,
+    size: u64,
+    file_count: u64,
+    child_count: usize,
+    top_extensions: Vec<pinkbin_scanner::ExtShare>,
+    scaffold_id: Option<String>,
+    modified_time: Option<u64>,
+    related_application: Option<String>,
+    protected: bool,
+    protection_reason: Option<String>,
+}
+
+impl From<&Node> for DirectorySummary {
+    fn from(node: &Node) -> Self {
+        Self {
+            name: node.name.clone(),
+            path: node.path.clone(),
+            size: node.size,
+            file_count: node.file_count,
+            child_count: node.children.iter().filter(|child| child.is_dir).count(),
+            top_extensions: node.top_extensions.clone(),
+            scaffold_id: node.scaffold_id.clone(),
+            modified_time: std::fs::metadata(&node.path)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs()),
+            related_application: node.scaffold_id.clone(),
+            protected: false,
+            protection_reason: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DirectoryPage {
+    items: Vec<DirectorySummary>,
+    total: usize,
+    offset: usize,
+    limit: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ScanResult {
+    root: DirectorySummary,
+    page: DirectoryPage,
+}
+
+#[derive(Debug)]
+struct ScanIndex {
+    root: DirectorySummary,
+    children_by_parent: HashMap<String, Vec<DirectorySummary>>,
+    all: Vec<DirectorySummary>,
+}
+
+impl ScanIndex {
+    fn from_node(root: Node) -> Self {
+        fn visit(
+            node: Node,
+            parent: Option<&str>,
+            children_by_parent: &mut HashMap<String, Vec<DirectorySummary>>,
+            all: &mut Vec<DirectorySummary>,
+        ) -> DirectorySummary {
+            let summary = DirectorySummary::from(&node);
+            if let Some(parent) = parent {
+                children_by_parent
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push(summary.clone());
+                all.push(summary.clone());
+            }
+            for child in node.children.into_iter().filter(|child| child.is_dir) {
+                visit(child, Some(&summary.path), children_by_parent, all);
+            }
+            summary
+        }
+
+        let mut children_by_parent = HashMap::new();
+        let mut all = Vec::new();
+        let root = visit(root, None, &mut children_by_parent, &mut all);
+        Self {
+            root,
+            children_by_parent,
+            all,
+        }
+    }
+
+    fn page(
+        &self,
+        parent_path: Option<&str>,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> DirectoryPage {
+        let query = query.trim().to_lowercase();
+        let mut items = if query.is_empty() {
+            self.children_by_parent
+                .get(parent_path.unwrap_or(&self.root.path))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.all
+                .iter()
+                .filter(|item| {
+                    item.name.to_lowercase().contains(&query)
+                        || item.path.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect()
+        };
+        items.sort_by(|left, right| {
+            right
+                .size
+                .cmp(&left.size)
+                .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
+        });
+        let total = items.len();
+        let limit = limit.clamp(1, 500);
+        let items = items.into_iter().skip(offset).take(limit).collect();
+        DirectoryPage {
+            items,
+            total,
+            offset,
+            limit,
+        }
+    }
+
+    fn initial_result(&self) -> ScanResult {
+        ScanResult {
+            root: self.root.clone(),
+            page: self.page(Some(&self.root.path), "", 0, 200),
+        }
+    }
 }
 
 fn request_scan_cancel(slot: &Mutex<Option<Arc<AtomicBool>>>) -> bool {
@@ -55,7 +194,7 @@ async fn scan_path(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
-) -> Result<Node, String> {
+) -> Result<ScanResult, String> {
     let p = PathBuf::from(&path);
     let app_for_progress = app.clone();
     let app_for_stats = app.clone();
@@ -78,6 +217,7 @@ async fn scan_path(
         let scan_result = scan_with_stats(
             p,
             ScanOptions {
+                keep_files_per_dir: Some(0),
                 cancelled: Some(cancelled_for_scan),
                 ..ScanOptions::default()
             },
@@ -92,13 +232,11 @@ async fn scan_path(
                 );
             },
         );
-        // After the scan returns, walk the tree once to fill scaffold_id and
-        // apply the depth-based breadth caps that the frontend's tagScaffolds
-        // used to apply. Doing both here in one pass with pre-compiled
-        // GlobSets replaces the previous per-directory IPC storm.
+        // Fill scaffold tags before moving the directory-only tree into the
+        // backend index. The initial IPC response contains only one page.
         let tag_t0 = std::time::Instant::now();
         scan_result.map(|(mut node, stats)| {
-            tag_and_truncate(&mut node, &compiled, 0);
+            tag_tree(&mut node, &compiled);
             (node, stats, tag_t0.elapsed().as_millis() as u64)
         })
     })
@@ -129,7 +267,10 @@ async fn scan_path(
                 "scan-stats",
                 &ScanStatsEvent::from((cmd_ms, tag_ms, &stats)),
             );
-            Ok(node)
+            let index = ScanIndex::from_node(node);
+            let response = index.initial_result();
+            *state.scan_index.lock().unwrap() = Some(index);
+            Ok(response)
         }
         Err(e) => Err(e.to_string()),
     }
@@ -145,40 +286,33 @@ async fn scan_path(
 /// scaffold target (e.g. `C:\Users\<u>\Documents\xwechat_files`) or one nested
 /// inside a populated install dir (`Weixin\<v>\WeChatPlayer.bin`) could be
 /// truncated out at deeper scan roots where the cap shrinks to 20.
-fn tag_and_truncate(node: &mut Node, compiled: &[CompiledScaffold], depth: usize) {
+fn tag_tree(node: &mut Node, compiled: &[CompiledScaffold]) {
     if node.is_dir {
         node.scaffold_id = detect_compiled(compiled, std::path::Path::new(&node.path));
     }
     for c in &mut node.children {
-        tag_and_truncate(c, compiled, depth + 1);
-    }
-    let cap = if depth < 2 {
-        100
-    } else if depth < 4 {
-        50
-    } else {
-        20
-    };
-    if node.children.len() > cap {
-        // Partition tagged subtrees first (preserving their original size-desc
-        // order), then fill remaining slots from the rest. Cap the tagged group
-        // at `cap` too, so a freak case with > cap matches at one level still
-        // produces a bounded tree.
-        let (tagged, rest): (Vec<Node>, Vec<Node>) =
-            node.children.drain(..).partition(has_scaffold_tag);
-        let mut survivors: Vec<Node> = tagged.into_iter().take(cap).collect();
-        let need = cap.saturating_sub(survivors.len());
-        survivors.extend(rest.into_iter().take(need));
-        // Restore size-desc order for display (partition mixed tagged in front).
-        survivors.sort_by_key(|c| std::cmp::Reverse(c.size));
-        node.children = survivors;
+        tag_tree(c, compiled);
     }
 }
 
-/// True if `n` itself, or any descendant, has a scaffold_id assigned. Used by
-/// `tag_and_truncate` to decide which subtrees must survive truncation.
-fn has_scaffold_tag(n: &Node) -> bool {
-    n.scaffold_id.is_some() || n.children.iter().any(has_scaffold_tag)
+#[tauri::command]
+fn list_directories(
+    state: State<'_, AppState>,
+    parent_path: Option<String>,
+    query: Option<String>,
+    offset: usize,
+    limit: usize,
+) -> Result<DirectoryPage, String> {
+    let index = state.scan_index.lock().unwrap();
+    let index = index
+        .as_ref()
+        .ok_or_else(|| "scan index is not ready".to_string())?;
+    Ok(index.page(
+        parent_path.as_deref(),
+        query.as_deref().unwrap_or_default(),
+        offset,
+        limit,
+    ))
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -226,26 +360,6 @@ impl From<(u64, u64, &ScanStats)> for ScanStatsEvent {
 #[tauri::command]
 fn list_scaffolds(state: State<'_, AppState>) -> Vec<Scaffold> {
     state.scaffolds.lock().unwrap().clone()
-}
-
-/// Fast size-only walk used to seed the progress-bar denominator before the
-/// real scan starts. Single jwalk pass, sums file sizes, no other state.
-#[tauri::command]
-async fn estimate_size(path: String) -> Result<u64, String> {
-    let p = PathBuf::from(&path);
-    tokio::task::spawn_blocking(move || -> u64 {
-        let mut total: u64 = 0;
-        for entry in pinkbin_walker(&p).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                if let Ok(md) = entry.metadata() {
-                    total = total.saturating_add(md.len());
-                }
-            }
-        }
-        total
-    })
-    .await
-    .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -1365,6 +1479,7 @@ pub fn run() {
                 scaffolds: Mutex::new(scaffolds),
                 advisor: Mutex::new(None),
                 scan_cancel: Mutex::new(None),
+                scan_index: Mutex::new(None),
                 quarantine_root,
                 undo_log,
             });
@@ -1373,7 +1488,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             scan_path,
             cancel_scan,
-            estimate_size,
+            list_directories,
             list_scaffolds,
             detect_scaffold,
             scope_sizes,
@@ -1543,5 +1658,52 @@ mod tests {
 
         assert_eq!(event.fallback_reason.as_deref(), Some("access denied"));
         assert_eq!(event.files_retained, 7);
+    }
+
+    #[test]
+    fn scan_index_sorts_pages_and_searches_all_directories() {
+        let leaf = |name: &str, path: &str, size: u64| Node {
+            name: name.into(),
+            path: path.into(),
+            is_dir: true,
+            size,
+            file_count: 1,
+            children: Vec::new(),
+            scaffold_id: None,
+            top_extensions: Vec::new(),
+        };
+        let root = Node {
+            name: "C:\\".into(),
+            path: "C:\\".into(),
+            is_dir: true,
+            size: 40,
+            file_count: 4,
+            children: vec![
+                leaf("beta", "C:\\beta", 10),
+                Node {
+                    children: vec![leaf("Nested", "C:\\alpha\\Nested", 5)],
+                    ..leaf("alpha", "C:\\alpha", 10)
+                },
+                leaf("gamma", "C:\\gamma", 20),
+            ],
+            scaffold_id: None,
+            top_extensions: Vec::new(),
+        };
+        let index = ScanIndex::from_node(root);
+
+        let first = index.page(Some("C:\\"), "", 0, 2);
+        assert_eq!(first.total, 3);
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gamma", "alpha"]
+        );
+
+        let search = index.page(None, "NESTED", 0, 20);
+        assert_eq!(search.total, 1);
+        assert_eq!(search.items[0].path, "C:\\alpha\\Nested");
     }
 }

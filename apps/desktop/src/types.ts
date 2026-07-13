@@ -15,6 +15,32 @@ export interface Node {
   top_extensions: ExtShare[];
 }
 
+export interface DirectorySummary {
+  name: string;
+  path: string;
+  size: number;
+  file_count: number;
+  child_count: number;
+  top_extensions: ExtShare[];
+  scaffold_id?: string | null;
+  modified_time?: number | null;
+  related_application?: string | null;
+  protected: boolean;
+  protection_reason?: string | null;
+}
+
+export interface DirectoryPage {
+  items: DirectorySummary[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ScanResult {
+  root: DirectorySummary;
+  page: DirectoryPage;
+}
+
 export type Risk = 'low' | 'medium' | 'high';
 export type Mode = 'recycle' | 'quarantine' | 'delete';
 export type Action = Mode | 'keep' | 'custom';

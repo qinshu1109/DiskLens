@@ -236,7 +236,7 @@ where
         PathBuf::from(&volume_root)
     };
 
-    let node = build_node(start_frn, &start_path, &entries, &sizes, 0);
+    let node = build_node(start_frn, &start_path, &entries, &sizes);
     Ok(node)
 }
 
@@ -268,7 +268,6 @@ fn build_node(
     path: &Path,
     entries: &HashMap<u64, Entry>,
     sizes: &HashMap<u64, (u64, u64)>,
-    depth: usize,
 ) -> Node {
     let entry = entries.get(&frn);
     let (size, file_count) = sizes.get(&frn).copied().unwrap_or((0, 0));
@@ -295,15 +294,7 @@ fn build_node(
             .collect();
         kids.sort_by_key(|k| std::cmp::Reverse(k.1));
 
-        // Cap depth/breadth so the JSON sent to the frontend stays sane.
-        let breadth_cap = if depth < 2 {
-            200
-        } else if depth < 4 {
-            80
-        } else {
-            25
-        };
-        for (cfrn, _) in kids.iter().take(breadth_cap) {
+        for (cfrn, _) in &kids {
             let centry = match entries.get(cfrn) {
                 Some(c) => c,
                 None => continue,
@@ -321,9 +312,10 @@ fn build_node(
                     .unwrap_or_else(|| "(none)".into());
                 *ext_bytes.entry(ext.clone()).or_insert(0) += centry.own_size;
                 *ext_count.entry(ext).or_insert(0) += 1;
+                continue;
             }
 
-            let cnode = build_node(*cfrn, &cpath, entries, sizes, depth + 1);
+            let cnode = build_node(*cfrn, &cpath, entries, sizes);
             children_nodes.push(cnode);
         }
     }
@@ -348,5 +340,62 @@ fn build_node(
         children: children_nodes,
         scaffold_id: None,
         top_extensions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mft_tree_keeps_all_directories_but_no_file_leaves() {
+        let root_frn = KnownNtfsFileRecordNumber::RootDirectory as u64;
+        let mut entries = HashMap::new();
+        let mut sizes = HashMap::new();
+        let mut children = Vec::new();
+        for frn in 10..211 {
+            children.push(frn);
+            entries.insert(
+                frn,
+                Entry {
+                    name: format!("dir-{frn}"),
+                    parent_frn: root_frn,
+                    own_size: 0,
+                    is_dir: true,
+                    children: Vec::new(),
+                },
+            );
+            sizes.insert(frn, (1, 1));
+        }
+        children.push(999);
+        entries.insert(
+            999,
+            Entry {
+                name: "file.bin".into(),
+                parent_frn: root_frn,
+                own_size: 7,
+                is_dir: false,
+                children: Vec::new(),
+            },
+        );
+        sizes.insert(999, (7, 1));
+        entries.insert(
+            root_frn,
+            Entry {
+                name: "C:\\".into(),
+                parent_frn: root_frn,
+                own_size: 0,
+                is_dir: true,
+                children,
+            },
+        );
+        sizes.insert(root_frn, (208, 202));
+
+        let node = build_node(root_frn, Path::new("C:\\"), &entries, &sizes);
+
+        assert_eq!(node.children.len(), 201);
+        assert!(node.children.iter().all(|child| child.is_dir));
+        assert_eq!(node.top_extensions[0].ext, "bin");
+        assert_eq!(node.top_extensions[0].bytes, 7);
     }
 }

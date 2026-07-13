@@ -14,6 +14,7 @@ import { Logo } from './components/Logo';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { formatBytes } from './format';
 import { loadSettings, isConfigured } from './advisorClient';
+import type { DirectorySummary, Node } from './types';
 
 function isDriveRoot(p: string): boolean {
   // C: / C:\ / C:/  — anything beyond is a subfolder
@@ -33,6 +34,8 @@ interface ScanStatsEvent {
   files_seen: number;
   bytes_seen: number;
   dirs_in_acc: number;
+  fallback_reason?: string | null;
+  files_retained: number;
 }
 
 interface ScanDiag {
@@ -140,22 +143,29 @@ export default function App() {
         api.volumeInfo(pickedPath)
           .then((info) => { if (info) setScanTotalBytes(info.used_bytes); })
           .catch(() => {});
-      } else {
-        // Subfolder: run a fast size-only walk in parallel with the real scan.
-        // The real scan is doing the same work either way; this just gives the
-        // progress bar an exact denominator a bit ahead of completion.
-        api.estimateSize(pickedPath)
-          .then((bytes) => { if (bytes > 0) setScanTotalBytes(bytes); })
-          .catch(() => {});
       }
     }
     const tTotal0 = performance.now();
     try {
       const tScan0 = performance.now();
-      const node = await api.scan(pickedPath);
+      const result = await api.scan(pickedPath);
       const tScan1 = performance.now();
 
       const tSet0 = performance.now();
+      const toNode = (summary: DirectorySummary): Node => ({
+        name: summary.name,
+        path: summary.path,
+        is_dir: true,
+        size: summary.size,
+        file_count: summary.file_count,
+        children: [],
+        scaffold_id: summary.scaffold_id,
+        top_extensions: summary.top_extensions,
+      });
+      const node: Node = {
+        ...toNode(result.root),
+        children: result.page.items.map(toNode),
+      };
       setRoot(node);
       select(node.path);
       const tSet1 = performance.now();

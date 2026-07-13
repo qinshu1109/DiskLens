@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   Node,
+  ScanResult,
+  DirectoryPage,
   Scaffold,
   AdvisorRequest,
   AdvisorResponse,
@@ -15,7 +17,15 @@ import * as mocks from './mocks';
 
 export const api = {
   scan: (path: string) =>
-    isTauri ? invoke<Node>('scan_path', { path }) : mocks.scan(path),
+    isTauri ? invoke<ScanResult>('scan_path', { path }) : mockScanResult(path),
+
+  cancelScan: () =>
+    isTauri ? invoke<boolean>('cancel_scan') : Promise.resolve(false),
+
+  listDirectories: (parentPath: string | null, query: string, offset: number, limit: number) =>
+    isTauri
+      ? invoke<DirectoryPage>('list_directories', { parentPath, query, offset, limit })
+      : mockScanResult(parentPath ?? '').then((result) => result.page),
 
   listScaffolds: () =>
     isTauri ? invoke<Scaffold[]>('list_scaffolds') : Promise.resolve(mocks.SCAFFOLDS),
@@ -83,9 +93,6 @@ export const api = {
       ? invoke<{ total_bytes: number; used_bytes: number; free_bytes: number }>('volume_info', { path })
       : Promise.resolve(null),
 
-  estimateSize: (path: string) =>
-    isTauri ? invoke<number>('estimate_size', { path }) : Promise.resolve(0),
-
   setAdvisor: (
     provider: 'openai' | 'anthropic' | 'gemini' | 'ollama',
     model: string,
@@ -122,3 +129,25 @@ export const api = {
   ) =>
     isTauri ? invoke<void>('open_steam_url', { action, appid }) : Promise.resolve(),
 };
+
+async function mockScanResult(path: string): Promise<ScanResult> {
+  const root = await mocks.scan(path);
+  const summary = (node: Node) => ({
+    name: node.name,
+    path: node.path,
+    size: node.size,
+    file_count: node.file_count,
+    child_count: node.children.filter((child) => child.is_dir).length,
+    top_extensions: node.top_extensions,
+    scaffold_id: node.scaffold_id,
+    modified_time: null,
+    related_application: node.scaffold_id,
+    protected: false,
+    protection_reason: null,
+  });
+  const items = root.children.filter((child) => child.is_dir).map(summary).sort((a, b) => b.size - a.size);
+  return {
+    root: summary(root),
+    page: { items, total: items.length, offset: 0, limit: 200 },
+  };
+}

@@ -129,10 +129,7 @@ pub async fn advise_with_options(
                 ]
             });
             let r = client
-                .post(format!(
-                    "{}/chat/completions",
-                    base_url.trim_end_matches('/')
-                ))
+                .post(openai_chat_completions_url(base_url)?)
                 .bearer_auth(api_key)
                 .json(&body)
                 .send()
@@ -252,6 +249,22 @@ pub async fn advise_with_options(
     Ok(parse_response(&raw, req))
 }
 
+fn openai_chat_completions_url(base_url: &str) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url.trim())?;
+    let path = url.path().trim_end_matches('/');
+    let endpoint = if path.ends_with("/chat/completions") {
+        path.to_string()
+    } else if path.is_empty() {
+        "/v1/chat/completions".to_string()
+    } else {
+        format!("{path}/chat/completions")
+    };
+    url.set_path(&endpoint);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
 fn request_error(error: reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
         anyhow::anyhow!("AI request timed out")
@@ -263,6 +276,7 @@ fn request_error(error: reqwest::Error) -> anyhow::Error {
 pub fn parse_response(raw: &str, req: &AdvisorRequest) -> AdvisorResponse {
     let parsed = serde_json::from_str(raw)
         .or_else(|_| serde_json::from_str(strip_codefence(raw)))
+        .or_else(|_| parse_embedded_response(raw))
         .unwrap_or_else(|_| AdvisorResponse {
             what: "AI 返回了非结构化说明".into(),
             category: "unknown".into(),
@@ -274,6 +288,21 @@ pub fn parse_response(raw: &str, req: &AdvisorRequest) -> AdvisorResponse {
             suggested_scaffold: None,
         });
     clamp_response(parsed, req)
+}
+
+fn parse_embedded_response(raw: &str) -> Result<AdvisorResponse, serde_json::Error> {
+    for (offset, character) in raw.char_indices() {
+        if character != '{' {
+            continue;
+        }
+        if let Some(Ok(response)) = serde_json::Deserializer::from_str(&raw[offset..])
+            .into_iter::<AdvisorResponse>()
+            .next()
+        {
+            return Ok(response);
+        }
+    }
+    serde_json::from_str(raw)
 }
 
 fn clamp_response(mut response: AdvisorResponse, req: &AdvisorRequest) -> AdvisorResponse {
@@ -369,6 +398,37 @@ mod tests {
     }
 
     #[test]
+    fn openai_root_base_url_uses_v1_chat_completions() {
+        let url = openai_chat_completions_url("https://example.test").unwrap();
+
+        assert_eq!(url.as_str(), "https://example.test/v1/chat/completions");
+    }
+
+    #[test]
+    fn openai_v1_base_url_is_not_duplicated() {
+        let url = openai_chat_completions_url("https://example.test/v1/").unwrap();
+
+        assert_eq!(url.as_str(), "https://example.test/v1/chat/completions");
+    }
+
+    #[test]
+    fn openai_prefixed_base_url_preserves_its_prefix() {
+        let url = openai_chat_completions_url("https://example.test/gateway/").unwrap();
+
+        assert_eq!(
+            url.as_str(),
+            "https://example.test/gateway/chat/completions"
+        );
+    }
+
+    #[test]
+    fn openai_full_endpoint_is_not_duplicated() {
+        let url = openai_chat_completions_url("https://example.test/v1/chat/completions").unwrap();
+
+        assert_eq!(url.as_str(), "https://example.test/v1/chat/completions");
+    }
+
+    #[test]
     fn plain_text_falls_back_to_a_conservative_structured_response() {
         let response = parse_response("用途暂时不明确，请先人工确认。", &request("C:\\Mystery"));
 
@@ -376,6 +436,22 @@ mod tests {
         assert_eq!(response.action, "keep");
         assert_eq!(response.risk, "medium");
         assert!(response.needs_inspection);
+    }
+
+    #[test]
+    fn structured_json_is_extracted_from_compatible_provider_preamble() {
+        let raw = r#"I'll inspect this conservatively.
+        {"what":"renewable dependency cache","category":"cache","safe_to_delete":true,
+        "risk":"low","action":"recycle","reasoning":"can be restored by reinstalling dependencies",
+        "needs_inspection":false,"suggested_scaffold":null}
+        Extra provider text."#;
+
+        let response = parse_response(raw, &request("C:\\project\\node_modules"));
+
+        assert_eq!(response.what, "renewable dependency cache");
+        assert!(response.safe_to_delete);
+        assert_eq!(response.action, "recycle");
+        assert!(!response.needs_inspection);
     }
 
     #[test]

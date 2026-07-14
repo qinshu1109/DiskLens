@@ -36,6 +36,8 @@ interface ScanProgressEvent {
   files_seen: number;
   bytes_seen: number;
   current_path: string;
+  total_items?: number | null;
+  phase?: string;
 }
 
 interface ScanStatsEvent {
@@ -59,6 +61,7 @@ export default function App() {
   const [elapsedMs, setElapsedMs] = useState<number | null>(demo ? 842 : null);
   const [compatibility, setCompatibility] = useState<string | null>(demo ? null : null);
   const [progress, setProgress] = useState<ScanProgressEvent | null>(null);
+  const [cancelPending, setCancelPending] = useState(false);
   const [volume, setVolume] = useState<Volume | null>(demo ? DEMO_VOLUME : null);
   const [showSettings, setShowSettings] = useState(() => demo && new URLSearchParams(window.location.search).get('settings') === '1');
   const [aiConfigured, setAiConfigured] = useState(demo);
@@ -68,6 +71,7 @@ export default function App() {
   const [cleanupResult, setCleanupResult] = useState<CleanupReport | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'warning'; text: string } | null>(null);
   const lastStats = useRef<ScanStatsEvent | null>(null);
+  const cancelRequested = useRef(false);
 
   const selected = useMemo(() => knownRows.find((row) => row.path === selectedPath) ?? result?.root ?? null, [knownRows, result, selectedPath]);
   const checked = useMemo(() => selectionStats(knownRows, checkedPaths), [checkedPaths, knownRows]);
@@ -134,10 +138,11 @@ export default function App() {
   const scan = async () => {
     if (!pickedPath) { await pickDirectory(); return; }
     if (demo) {
-      setStatus('scanning'); setProgress({ files_seen: 284_100, bytes_seen: 127 * 1024 ** 3, current_path: 'C:\\Users\\alex\\AppData' });
+      setStatus('scanning'); setProgress({ files_seen: 284_100, bytes_seen: 127 * 1024 ** 3, current_path: 'C:\\Users\\alex\\AppData', total_items: 500_000, phase: 'MFT 读取' });
       window.setTimeout(() => { setStatus('complete'); setProgress(null); setElapsedMs(842); setNotice(null); }, 480);
       return;
     }
+    cancelRequested.current = false; setCancelPending(false);
     setStatus('scanning'); setError(null); setNotice(null); setProgress(null); setElapsedMs(null); setCompatibility(null); lastStats.current = null;
     const started = performance.now();
     try {
@@ -150,15 +155,29 @@ export default function App() {
       await updateVolume(pickedPath, next);
       setStatus('complete');
     } catch (scanError) {
-      setError(String(scanError)); setStatus('error');
+      const message = String(scanError);
+      if (cancelRequested.current && /cancelled|canceled|已取消/i.test(message)) {
+        setError(null); setStatus('idle'); setNotice({ tone: 'warning', text: '扫描已取消。' });
+      } else {
+        setError(message); setStatus('error');
+      }
     } finally {
-      setProgress(null);
+      cancelRequested.current = false; setCancelPending(false); setProgress(null);
     }
   };
 
   const cancelScan = async () => {
+    if (cancelPending) return;
+    cancelRequested.current = true;
+    setCancelPending(true);
     const cancelled = await api.cancelScan().catch(() => false);
-    if (cancelled) setNotice({ tone: 'warning', text: '正在取消扫描，请稍候…' });
+    if (cancelled) {
+      setNotice({ tone: 'warning', text: '正在取消扫描，请稍候…' });
+    } else {
+      cancelRequested.current = false;
+      setCancelPending(false);
+      setNotice({ tone: 'warning', text: '当前没有可取消的扫描。' });
+    }
   };
 
   const toggleRow = (row: DirectorySummary) => setCheckedPaths((current) => toggleSelection(current, row));
@@ -214,6 +233,7 @@ export default function App() {
         pickedPath={pickedPath}
         query={query}
         status={status}
+        cancelPending={cancelPending}
         elapsedMs={elapsedMs}
         onPick={pickDirectory}
         onQuery={setQuery}
@@ -224,7 +244,7 @@ export default function App() {
 
       <DiskSummary result={result} volume={volume} reclaimable={checked.bytes} compatibility={compatibility} />
 
-      {status === 'scanning' && <ScanBanner progress={progress} onCancel={cancelScan} />}
+      {status === 'scanning' && <ScanBanner progress={progress} cancelPending={cancelPending} onCancel={cancelScan} />}
       {status === 'error' && <div className="app-banner error"><span>扫描失败：{error}</span><button onClick={scan}>重试</button></div>}
       {notice && <div className={`app-banner ${notice.tone}`}><span>{notice.text}</span><button aria-label="关闭提示" onClick={() => setNotice(null)}><X size={15} /></button></div>}
 
@@ -274,8 +294,8 @@ export default function App() {
   );
 }
 
-function Toolbar({ pickedPath, query, status, elapsedMs, onPick, onQuery, onScan, onCancel, onSettings }: {
-  pickedPath: string; query: string; status: ScanStatus; elapsedMs: number | null;
+function Toolbar({ pickedPath, query, status, cancelPending, elapsedMs, onPick, onQuery, onScan, onCancel, onSettings }: {
+  pickedPath: string; query: string; status: ScanStatus; cancelPending: boolean; elapsedMs: number | null;
   onPick: () => void; onQuery: (value: string) => void; onScan: () => void; onCancel: () => void; onSettings: () => void;
 }) {
   const windowAction = (action: 'minimize' | 'maximize' | 'close') => {
@@ -289,7 +309,7 @@ function Toolbar({ pickedPath, query, status, elapsedMs, onPick, onQuery, onScan
     <header className="toolbar" data-tauri-drag-region>
       <div className="brand-lockup" data-tauri-drag-region><span className="app-icon"><HardDrive size={18} /></span><strong>{PROJECT_NAME}</strong></div>
       <button className="path-picker" onClick={onPick} title={pickedPath || '选择磁盘或目录'}><HardDrive size={15} /><span>{pickedPath || '选择磁盘或目录'}</span><ChevronDown size={14} /></button>
-      <button className="scan-button" onClick={status === 'scanning' ? onCancel : onScan}>{status === 'scanning' ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}{status === 'scanning' ? '取消扫描' : pickedPath ? '重新扫描' : '开始扫描'}</button>
+      <button className="scan-button" disabled={cancelPending} onClick={status === 'scanning' ? onCancel : onScan}>{status === 'scanning' ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}{cancelPending ? '正在取消…' : status === 'scanning' ? '取消扫描' : pickedPath ? '重新扫描' : '开始扫描'}</button>
       <label className="search-field"><Search size={15} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="搜索目录或路径" aria-label="搜索目录或路径" /></label>
       <div className={`scan-status ${status}`}><span />{status === 'complete' ? `扫描完成 · ${elapsedMs ? `${(elapsedMs / 1000).toFixed(2)} 秒` : '耗时未知'}` : status === 'scanning' ? '正在扫描' : status === 'error' ? '扫描失败' : '等待扫描'}</div>
       <button className="icon-button toolbar-settings" onClick={onSettings} aria-label="AI 设置"><SettingsIcon size={17} /></button>
@@ -314,8 +334,19 @@ function DiskSummary({ result, volume, reclaimable, compatibility }: { result: S
   );
 }
 
-function ScanBanner({ progress, onCancel }: { progress: ScanProgressEvent | null; onCancel: () => void }) {
-  return <div className="scan-banner"><div><LoaderCircle className="spin" size={17} /><span>{progress ? `正在扫描 ${formatCount(progress.files_seen)} 个项目 · ${formatBytes(progress.bytes_seen)}` : '正在准备扫描…'}</span><code title={progress?.current_path}>{progress?.current_path}</code></div><button onClick={onCancel}>取消</button></div>;
+function ScanBanner({ progress, cancelPending, onCancel }: { progress: ScanProgressEvent | null; cancelPending: boolean; onCancel: () => void }) {
+  const determinate = Boolean(progress?.total_items && progress.total_items > 0);
+  const percent = determinate ? Math.min(100, progress!.files_seen / progress!.total_items! * 100) : 0;
+  const progressProps = determinate ? { 'aria-valuenow': Math.round(percent), 'aria-valuemin': 0, 'aria-valuemax': 100 } : {};
+  return (
+    <div className="scan-banner" aria-live="polite">
+      <div className="scan-banner-content">
+        <div className="scan-banner-copy"><LoaderCircle className="spin" size={17} /><span>{progress ? `${progress.phase ?? '正在扫描'} · ${formatCount(progress.files_seen)} 个项目 · ${formatBytes(progress.bytes_seen)}` : '正在准备扫描…'}</span><code title={progress?.current_path}>{progress?.current_path}</code></div>
+        <div className={`scan-progress-track${determinate ? '' : ' indeterminate'}`} role="progressbar" aria-label={progress?.phase ?? '扫描进度'} {...progressProps}><i style={determinate ? { width: `${percent}%` } : undefined} /></div>
+      </div>
+      <button onClick={onCancel} disabled={cancelPending}>{cancelPending ? '正在取消…' : '取消'}</button>
+    </div>
+  );
 }
 
 function CleanupPreview({ rows, bytes, busy, onCancel, onConfirm }: { rows: DirectorySummary[]; bytes: number; busy: boolean; onCancel: () => void; onConfirm: () => void }) {

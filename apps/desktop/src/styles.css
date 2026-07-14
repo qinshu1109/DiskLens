@@ -177,9 +177,13 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   padding: 0 18px;
   border-bottom: 1px solid var(--border);
 }
-.scan-banner { color: #174ea6; background: #edf4ff; }
-.scan-banner > div { display: flex; align-items: center; gap: var(--space-sm); min-width: 0; }
+.scan-banner { flex-basis: 46px; color: #174ea6; background: #edf4ff; }
+.scan-banner-content { display: grid; flex: 1; gap: 5px; min-width: 0; }
+.scan-banner-copy { display: flex; align-items: center; gap: var(--space-sm); min-width: 0; line-height: 1; }
 .scan-banner code { overflow: hidden; color: #45617f; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.75rem; text-overflow: ellipsis; white-space: nowrap; }
+.scan-progress-track { position: relative; height: 4px; overflow: hidden; background: #cfddf4; border-radius: 999px; }
+.scan-progress-track i { display: block; width: 0; height: 100%; background: var(--primary); border-radius: inherit; transition: width 180ms ease-out; }
+.scan-progress-track.indeterminate i { width: 32%; animation: scan-progress 1.15s ease-in-out infinite; }
 .scan-banner button, .app-banner button { padding: 4px 9px; color: inherit; background: transparent; border: 0; border-radius: var(--radius-sm); cursor: pointer; }
 .scan-banner button:hover, .app-banner button:hover { background: rgba(0, 0, 0, 0.06); }
 .app-banner.success { color: var(--success); background: var(--success-bg); }
@@ -402,7 +406,12 @@ input[type="checkbox"]:disabled { cursor: not-allowed; }
 
 .spin { animation: rotate 0.8s linear infinite; }
 @keyframes rotate { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spin, .spinner { animation: none; } }
+@keyframes scan-progress { from { transform: translateX(-110%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) {
+  .spin, .spinner, .scan-progress-track.indeterminate i { animation: none; }
+  .scan-progress-track i { transition: none; }
+  .scan-progress-track.indeterminate i { width: 100%; opacity: 0.55; }
+}
 
 @media (max-width: 1320px) {
   .brand-lockup { min-width: 118px; }

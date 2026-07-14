@@ -33,6 +33,8 @@ struct ScanProgressEvent {
     files_seen: u64,
     bytes_seen: u64,
     current_path: String,
+    total_items: Option<u64>,
+    phase: String,
 }
 
 struct AppState {
@@ -121,8 +123,7 @@ struct DirectorySummary {
 }
 
 impl DirectorySummary {
-    fn from_node(node: &Node, protection: &ProtectionPolicy) -> Self {
-        let protection_reason = protection.protection_reason(Path::new(&node.path));
+    fn from_node(node: &Node) -> Self {
         Self {
             name: node.name.clone(),
             path: node.path.clone(),
@@ -131,14 +132,13 @@ impl DirectorySummary {
             child_count: node.children.iter().filter(|child| child.is_dir).count(),
             top_extensions: node.top_extensions.clone(),
             scaffold_id: node.scaffold_id.clone(),
-            modified_time: std::fs::metadata(&node.path)
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs()),
+            // Avoid one random filesystem syscall per indexed directory. The
+            // field stays optional and can be resolved only when a future UI
+            // actually needs it without blocking initial scan results.
+            modified_time: None,
             related_application: node.scaffold_id.clone(),
-            protected: protection_reason.is_some(),
-            protection_reason,
+            protected: false,
+            protection_reason: None,
         }
     }
 }
@@ -165,15 +165,14 @@ struct ScanIndex {
 }
 
 impl ScanIndex {
-    fn from_node(root: Node, protection: &ProtectionPolicy) -> Self {
+    fn from_node(root: Node) -> Self {
         fn visit(
             node: Node,
             parent: Option<&str>,
-            protection: &ProtectionPolicy,
             children_by_parent: &mut HashMap<String, Vec<DirectorySummary>>,
             all: &mut Vec<DirectorySummary>,
         ) -> DirectorySummary {
-            let summary = DirectorySummary::from_node(&node, protection);
+            let summary = DirectorySummary::from_node(&node);
             if let Some(parent) = parent {
                 children_by_parent
                     .entry(parent.to_string())
@@ -182,20 +181,14 @@ impl ScanIndex {
                 all.push(summary.clone());
             }
             for child in node.children.into_iter().filter(|child| child.is_dir) {
-                visit(
-                    child,
-                    Some(&summary.path),
-                    protection,
-                    children_by_parent,
-                    all,
-                );
+                visit(child, Some(&summary.path), children_by_parent, all);
             }
             summary
         }
 
         let mut children_by_parent = HashMap::new();
         let mut all = Vec::new();
-        let root = visit(root, None, protection, &mut children_by_parent, &mut all);
+        let root = visit(root, None, &mut children_by_parent, &mut all);
         Self {
             root,
             children_by_parent,
@@ -285,13 +278,10 @@ async fn scan_path(
     }
     let cancelled_for_scan = cancelled.clone();
 
-    // Compile scaffolds outside spawn_blocking so we don't carry the AppState
-    // Mutex across thread boundaries. The compiled form is `Send` and used by
-    // the post-scan walk to fill `Node.scaffold_id`.
-    let compiled = compile_all(&state.scaffolds.lock().unwrap().clone());
+    let scaffolds = state.scaffolds.lock().unwrap().clone();
 
     let result = tokio::task::spawn_blocking(move || {
-        let scan_result = scan_with_stats(
+        scan_with_stats(
             p,
             ScanOptions {
                 keep_files_per_dir: Some(0),
@@ -305,17 +295,12 @@ async fn scan_path(
                         files_seen: progress.files_seen,
                         bytes_seen: progress.bytes_seen,
                         current_path: progress.current_path.clone(),
+                        total_items: progress.total_items,
+                        phase: progress.phase.clone(),
                     },
                 );
             },
-        );
-        // Fill scaffold tags before moving the directory-only tree into the
-        // backend index. The initial IPC response contains only one page.
-        let tag_t0 = std::time::Instant::now();
-        scan_result.map(|(mut node, stats)| {
-            tag_tree(&mut node, &compiled);
-            (node, stats, tag_t0.elapsed().as_millis() as u64)
-        })
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -331,7 +316,14 @@ async fn scan_path(
     }
 
     match result {
-        Ok((node, stats, tag_ms)) => {
+        Ok((node, stats)) => {
+            let index = ScanIndex::from_node(node);
+            let mut response = index.initial_result();
+            let tag_t0 = std::time::Instant::now();
+            let compiled = compile_all(&scaffolds);
+            tag_summary(&mut response.root, &compiled, &state.protection);
+            tag_page(&mut response.page, &compiled, &state.protection);
+            let tag_ms = tag_t0.elapsed().as_millis() as u64;
             let cmd_ms = cmd_t0.elapsed().as_millis() as u64;
             tracing::info!(
                 "scan_path: cmd_ms={} scanner_ms={} tag_ms={} overhead={}ms",
@@ -344,8 +336,6 @@ async fn scan_path(
                 "scan-stats",
                 &ScanStatsEvent::from((cmd_ms, tag_ms, &stats)),
             );
-            let index = ScanIndex::from_node(node, &state.protection);
-            let response = index.initial_result();
             *state.scan_index.lock().unwrap() = Some(index);
             Ok(response)
         }
@@ -353,22 +343,26 @@ async fn scan_path(
     }
 }
 
-/// Walks `node` in place, filling `scaffold_id` for directories and truncating
-/// each level's children to the same depth-based caps the old frontend
-/// `tagScaffolds` applied (depth<2 → 100, depth<4 → 50, else → 20).
-///
-/// Order matters: we recurse into ALL children first to propagate scaffold tags
-/// fully, then apply a tag-aware truncation that keeps any subtree containing a
-/// match before falling back to "biggest N" by size. Without this, a deep
-/// scaffold target (e.g. `C:\Users\<u>\Documents\xwechat_files`) or one nested
-/// inside a populated install dir (`Weixin\<v>\WeChatPlayer.bin`) could be
-/// truncated out at deeper scan roots where the cap shrinks to 20.
-fn tag_tree(node: &mut Node, compiled: &[CompiledScaffold]) {
-    if node.is_dir {
-        node.scaffold_id = detect_compiled(compiled, std::path::Path::new(&node.path));
-    }
-    for c in &mut node.children {
-        tag_tree(c, compiled);
+fn tag_summary(
+    summary: &mut DirectorySummary,
+    compiled: &[CompiledScaffold],
+    protection: &ProtectionPolicy,
+) {
+    let scaffold_id = detect_compiled(compiled, Path::new(&summary.path));
+    summary.scaffold_id = scaffold_id.clone();
+    summary.related_application = scaffold_id;
+    let protection_reason = protection.protection_reason(Path::new(&summary.path));
+    summary.protected = protection_reason.is_some();
+    summary.protection_reason = protection_reason;
+}
+
+fn tag_page(
+    page: &mut DirectoryPage,
+    compiled: &[CompiledScaffold],
+    protection: &ProtectionPolicy,
+) {
+    for summary in &mut page.items {
+        tag_summary(summary, compiled, protection);
     }
 }
 
@@ -380,16 +374,21 @@ fn list_directories(
     offset: usize,
     limit: usize,
 ) -> Result<DirectoryPage, String> {
-    let index = state.scan_index.lock().unwrap();
-    let index = index
-        .as_ref()
-        .ok_or_else(|| "scan index is not ready".to_string())?;
-    Ok(index.page(
-        parent_path.as_deref(),
-        query.as_deref().unwrap_or_default(),
-        offset,
-        limit,
-    ))
+    let mut page = {
+        let index = state.scan_index.lock().unwrap();
+        let index = index
+            .as_ref()
+            .ok_or_else(|| "scan index is not ready".to_string())?;
+        index.page(
+            parent_path.as_deref(),
+            query.as_deref().unwrap_or_default(),
+            offset,
+            limit,
+        )
+    };
+    let compiled = compile_all(&state.scaffolds.lock().unwrap().clone());
+    tag_page(&mut page, &compiled, &state.protection);
+    Ok(page)
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -403,7 +402,7 @@ struct ScanStatsEvent {
     build_tree_ms: u64,
     /// Time inside `scan_with_stats` (mft_ms + walk_ms + build_tree_ms + overhead).
     scanner_total_ms: u64,
-    /// Time spent in the post-scan tag-and-truncate pass (replaces frontend tagScaffolds).
+    /// Time spent tagging the initial response page on demand.
     tag_ms: u64,
     /// Time inside the `scan_path` command (scanner_total_ms + tag_ms + spawn_blocking overhead).
     cmd_total_ms: u64,
@@ -1167,18 +1166,19 @@ fn open_recycle_bin() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn execute_plan(
+async fn execute_plan(
     state: State<'_, AppState>,
     plan: Plan,
     dry_run: bool,
 ) -> Result<ExecutionReport, String> {
-    execute_report(
-        &plan,
-        dry_run,
-        &state.undo_log,
-        &state.quarantine_root,
-        &state.protection,
-    )
+    let undo_log = state.undo_log.clone();
+    let quarantine_root = state.quarantine_root.clone();
+    let protection = state.protection.clone();
+    tokio::task::spawn_blocking(move || {
+        execute_report(&plan, dry_run, &undo_log, &quarantine_root, &protection)
+    })
+    .await
+    .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())
 }
 
@@ -1927,7 +1927,7 @@ mod tests {
             scaffold_id: None,
             top_extensions: Vec::new(),
         };
-        let index = ScanIndex::from_node(root, &ProtectionPolicy::default());
+        let index = ScanIndex::from_node(root);
 
         let first = index.page(Some("C:\\"), "", 0, 2);
         assert_eq!(first.total, 3);
@@ -1943,5 +1943,36 @@ mod tests {
         let search = index.page(None, "NESTED", 0, 20);
         assert_eq!(search.total, 1);
         assert_eq!(search.items[0].path, "C:\\alpha\\Nested");
+    }
+
+    #[test]
+    fn directory_summary_is_tagged_on_demand() {
+        let scaffold = parse_toml(
+            r#"
+id = "cache-demo"
+name = "Cache demo"
+risk = "low"
+disclaimer = "test"
+detect = ["**/cache"]
+"#,
+        )
+        .unwrap();
+        let compiled = compile_all(&[scaffold]);
+        let node = Node {
+            name: "cache".into(),
+            path: "F:\\cache".into(),
+            is_dir: true,
+            size: 1,
+            file_count: 1,
+            children: Vec::new(),
+            scaffold_id: None,
+            top_extensions: Vec::new(),
+        };
+        let mut summary = DirectorySummary::from_node(&node);
+
+        tag_summary(&mut summary, &compiled, &ProtectionPolicy::default());
+
+        assert_eq!(summary.scaffold_id.as_deref(), Some("cache-demo"));
+        assert_eq!(summary.related_application.as_deref(), Some("cache-demo"));
     }
 }

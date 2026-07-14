@@ -50,6 +50,15 @@ where
     result
 }
 
+#[cfg(windows)]
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
 /// 系统级"垃圾/卷元数据"目录名（lowercase）。scanner 扫盘时整树跳过。
 /// 不只是性能：让回收站进 Node tree 会被前端 fallback 的 name_contains
 /// 当成"伪 app 数据 root"——用户曾把 xwechat_files 删进回收站后，
@@ -126,6 +135,8 @@ pub struct ScanProgress {
     pub files_seen: u64,
     pub bytes_seen: u64,
     pub current_path: String,
+    pub total_items: Option<u64>,
+    pub phase: String,
 }
 
 /// Phase-level timings for a scan. Diagnostic only — emit via the Tauri command
@@ -183,16 +194,14 @@ where
     }
     tracing::info!("scan: start root={:?}", root);
 
-    // Try the MFT fast path on Windows when the root is on an NTFS volume.
+    // Use MFT for whole-volume scans. A subdirectory scan should not pay the
+    // cost of reading an entire large volume before extracting one subtree.
     #[cfg(windows)]
     {
-        if let Some(letter) = drive_letter_of(&root) {
-            let subroot = if is_drive_root(&root) {
-                None
-            } else {
-                Some(root.as_path())
-            };
+        if is_drive_root(&root) {
+            let letter = drive_letter_of(&root).expect("drive roots always have a letter");
             let progress = &on_progress;
+            let cancelled = opts.cancelled.as_deref();
             stats.mft_attempted = true;
             let mft_t0 = Instant::now();
             // The `ntfs` crate can panic on non-NTFS volumes (e.g. CI runners,
@@ -200,19 +209,23 @@ where
             // we always fall back to walkdir cleanly. AssertUnwindSafe is OK
             // because we don't observe partial state on panic.
             let mft_result = catch_current_thread_panic_silently(|| {
-                mft::scan_volume(letter, subroot, |records, bytes| {
+                mft::scan_volume(letter, None, cancelled, |phase, completed, total, bytes| {
                     progress(&ScanProgress {
-                        files_seen: records,
+                        files_seen: completed,
                         bytes_seen: bytes,
-                        current_path: format!("MFT record {}", records),
+                        current_path: format!("{completed} / {total}"),
+                        total_items: Some(total),
+                        phase: phase.into(),
                     });
                 })
-            })
-            .unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "MFT scan panicked (likely non-NTFS volume)"
-                ))
             });
+            let mft_result = match mft_result {
+                Ok(result) => result,
+                Err(payload) => Err(anyhow::anyhow!(
+                    "MFT scan panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                )),
+            };
             match mft_result {
                 Ok(n) => {
                     stats.mft_ms = mft_t0.elapsed().as_millis() as u64;
@@ -232,12 +245,28 @@ where
                         files_seen: n.file_count,
                         bytes_seen: n.size,
                         current_path: "done (mft)".into(),
+                        total_items: None,
+                        phase: "完成".into(),
                     });
                     return Ok((n, stats));
                 }
                 Err(e) => {
                     stats.mft_ms = mft_t0.elapsed().as_millis() as u64;
+                    if opts
+                        .cancelled
+                        .as_ref()
+                        .is_some_and(|token| token.load(Ordering::Relaxed))
+                    {
+                        return Err(e);
+                    }
                     stats.fallback_reason = Some(format!("{e:#}"));
+                    progress(&ScanProgress {
+                        files_seen: 0,
+                        bytes_seen: 0,
+                        current_path: format!("MFT 不可用：{e}"),
+                        total_items: None,
+                        phase: "兼容扫描".into(),
+                    });
                     tracing::warn!(
                         "MFT scan failed after {} ms, falling back to walkdir: {e:#}",
                         stats.mft_ms
@@ -254,13 +283,21 @@ where
 
     // Phase 1: parallel walk. Each file updates only its direct parent; the
     // post-order build phase rolls directory totals up once.
+    let walk_cancelled = opts.cancelled.clone();
     let mut walker = WalkDirGeneric::<((), Option<u64>)>::new(&root)
         .skip_hidden(false)
         .follow_links(opts.follow_symlinks)
         .parallelism(jwalk::Parallelism::RayonDefaultPool {
             busy_timeout: std::time::Duration::from_secs(5),
         })
-        .process_read_dir(|_, _, _, children| {
+        .process_read_dir(move |_, _, _, children| {
+            if walk_cancelled
+                .as_ref()
+                .is_some_and(|token| token.load(Ordering::Relaxed))
+            {
+                children.clear();
+                return;
+            }
             children.retain(|res| {
                 let Ok(entry) = res else { return true };
                 if !entry.file_type.is_dir() {
@@ -347,6 +384,8 @@ where
                 files_seen: total_files,
                 bytes_seen: bytes_seen.load(Ordering::Relaxed),
                 current_path: path.to_string_lossy().to_string(),
+                total_items: None,
+                phase: "目录扫描".into(),
             });
         }
     }
@@ -369,7 +408,17 @@ where
         files_seen: stats.files_seen,
         bytes_seen: stats.bytes_seen,
         current_path: "done".into(),
+        total_items: None,
+        phase: "目录汇总".into(),
     });
+
+    if opts
+        .cancelled
+        .as_ref()
+        .is_some_and(|token| token.load(Ordering::Relaxed))
+    {
+        anyhow::bail!("scan cancelled");
+    }
 
     let build_t0 = Instant::now();
     let tree = build_tree(&root, &mut accs).node;

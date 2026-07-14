@@ -121,6 +121,68 @@ pub struct ExecutionReport {
     pub results: Vec<ItemResult>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupHistoryItem {
+    pub item_id: String,
+    pub source: PathBuf,
+    pub destination: Option<PathBuf>,
+    pub success: bool,
+    pub processed_bytes: u64,
+    pub error: Option<String>,
+    pub restored: bool,
+    pub restored_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupOperation {
+    pub operation_id: String,
+    pub timestamp: String,
+    pub action: Action,
+    pub reason: String,
+    pub item_count: usize,
+    pub success_count: usize,
+    pub failure_count: usize,
+    pub processed_bytes: u64,
+    pub actual_free_space_change: Option<i64>,
+    pub can_auto_restore: bool,
+    pub items: Vec<CleanupHistoryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub operation_id: String,
+    pub item_id: String,
+    pub source: PathBuf,
+    pub restored: bool,
+    pub restored_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OperationRecordV2 {
+    version: u32,
+    event: String,
+    operation: CleanupOperation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RestoreRecordV2 {
+    version: u32,
+    event: String,
+    operation_id: String,
+    item_id: String,
+    restored_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskObservationRecordV2 {
+    version: u32,
+    event: String,
+    operation_id: String,
+    free_before: u64,
+    free_after: u64,
+    actual_free_space_change: i64,
+}
+
 pub fn execute(
     plan: &Plan,
     dry_run: bool,
@@ -155,7 +217,6 @@ pub fn execute_report(
         std::process::id()
     );
     let mut results = Vec::with_capacity(plan.paths.len());
-    let mut successful_entries = Vec::new();
 
     if !dry_run && plan.action == Action::Quarantine {
         std::fs::create_dir_all(quarantine_root)?;
@@ -204,9 +265,6 @@ pub fn execute_report(
                         plan.reason.clone()
                     },
                 };
-                if !dry_run {
-                    successful_entries.push(entry.clone());
-                }
                 results.push(ItemResult {
                     path: path.clone(),
                     success: true,
@@ -225,8 +283,49 @@ pub fn execute_report(
         }
     }
 
-    if !successful_entries.is_empty() {
-        write_log(undo_log, &successful_entries)?;
+    if !dry_run {
+        let items = results
+            .iter()
+            .enumerate()
+            .map(|(index, result)| CleanupHistoryItem {
+                item_id: format!("{operation_id}:{index}"),
+                source: result.path.clone(),
+                destination: result
+                    .entry
+                    .as_ref()
+                    .and_then(|entry| entry.destination.clone()),
+                success: result.success,
+                processed_bytes: result.released_bytes,
+                error: result.error.clone(),
+                restored: false,
+                restored_at: None,
+            })
+            .collect::<Vec<_>>();
+        let success_count = items.iter().filter(|item| item.success).count();
+        let operation = CleanupOperation {
+            operation_id: operation_id.clone(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            action: plan.action,
+            reason: plan.reason.clone(),
+            item_count: items.len(),
+            success_count,
+            failure_count: items.len().saturating_sub(success_count),
+            processed_bytes: items
+                .iter()
+                .map(|item| item.processed_bytes)
+                .fold(0_u64, u64::saturating_add),
+            actual_free_space_change: None,
+            can_auto_restore: plan.action == Action::Quarantine && success_count > 0,
+            items,
+        };
+        append_json_line(
+            undo_log,
+            &OperationRecordV2 {
+                version: 2,
+                event: "operation".into(),
+                operation,
+            },
+        )?;
     }
     Ok(ExecutionReport {
         operation_id,
@@ -285,7 +384,191 @@ pub fn restore_quarantine(entry: &UndoEntry, policy: &ProtectionPolicy) -> anyho
         );
         copy_then_remove(quarantined, &entry.source)
     })?;
+    anyhow::ensure!(entry.source.exists(), "restore verification failed");
     Ok(())
+}
+
+pub fn list_cleanup_history(undo_log: &Path) -> anyhow::Result<Vec<CleanupOperation>> {
+    if !undo_log.exists() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(undo_log)?;
+    let mut operations = Vec::<CleanupOperation>::new();
+    let mut operation_index = std::collections::HashMap::<String, usize>::new();
+    let mut restores = Vec::<RestoreRecordV2>::new();
+    let mut observations = Vec::<DiskObservationRecordV2>::new();
+
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        let value: serde_json::Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!("skipping invalid cleanup history line: {error}");
+                continue;
+            }
+        };
+        if value.get("version").and_then(|value| value.as_u64()) == Some(2) {
+            match value.get("event").and_then(|value| value.as_str()) {
+                Some("operation") => {
+                    let record: OperationRecordV2 = serde_json::from_value(value)?;
+                    let index = operations.len();
+                    operation_index.insert(record.operation.operation_id.clone(), index);
+                    operations.push(record.operation);
+                }
+                Some("restore") => restores.push(serde_json::from_value(value)?),
+                Some("disk_observation") => observations.push(serde_json::from_value(value)?),
+                _ => tracing::warn!("skipping unknown cleanup history event"),
+            }
+            continue;
+        }
+
+        let entry: UndoEntry = match serde_json::from_value(value) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!("skipping incompatible legacy history line: {error}");
+                continue;
+            }
+        };
+        let index = if let Some(index) = operation_index.get(&entry.operation_id).copied() {
+            index
+        } else {
+            let index = operations.len();
+            operation_index.insert(entry.operation_id.clone(), index);
+            operations.push(CleanupOperation {
+                operation_id: entry.operation_id.clone(),
+                timestamp: entry.timestamp.clone(),
+                action: entry.action,
+                reason: entry.reason.clone(),
+                item_count: 0,
+                success_count: 0,
+                failure_count: 0,
+                processed_bytes: 0,
+                actual_free_space_change: None,
+                can_auto_restore: false,
+                items: Vec::new(),
+            });
+            index
+        };
+        let operation = &mut operations[index];
+        let item_id = format!("{}:{}", entry.operation_id, operation.items.len());
+        operation.items.push(CleanupHistoryItem {
+            item_id,
+            source: entry.source,
+            destination: entry.destination,
+            success: true,
+            processed_bytes: 0,
+            error: None,
+            restored: false,
+            restored_at: None,
+        });
+        operation.item_count += 1;
+        operation.success_count += 1;
+    }
+
+    for restore in restores {
+        if let Some(operation) = operation_index
+            .get(&restore.operation_id)
+            .and_then(|index| operations.get_mut(*index))
+        {
+            if let Some(item) = operation
+                .items
+                .iter_mut()
+                .find(|item| item.item_id == restore.item_id)
+            {
+                item.restored = true;
+                item.restored_at = Some(restore.restored_at);
+            }
+        }
+    }
+    for observation in observations {
+        if let Some(operation) = operation_index
+            .get(&observation.operation_id)
+            .and_then(|index| operations.get_mut(*index))
+        {
+            operation.actual_free_space_change = Some(observation.actual_free_space_change);
+        }
+    }
+    for operation in &mut operations {
+        operation.can_auto_restore = operation.action == Action::Quarantine
+            && operation.items.iter().any(|item| {
+                item.success
+                    && !item.restored
+                    && item.destination.as_deref().is_some_and(Path::exists)
+            });
+    }
+    operations.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+    Ok(operations)
+}
+
+pub fn record_disk_observation(
+    undo_log: &Path,
+    operation_id: &str,
+    free_before: u64,
+    free_after: u64,
+) -> anyhow::Result<()> {
+    let change =
+        (free_after as i128 - free_before as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    append_json_line(
+        undo_log,
+        &DiskObservationRecordV2 {
+            version: 2,
+            event: "disk_observation".into(),
+            operation_id: operation_id.into(),
+            free_before,
+            free_after,
+            actual_free_space_change: change,
+        },
+    )
+}
+
+pub fn restore_quarantine_item(
+    undo_log: &Path,
+    operation_id: &str,
+    item_id: &str,
+    policy: &ProtectionPolicy,
+) -> anyhow::Result<RestoreResult> {
+    let history = list_cleanup_history(undo_log)?;
+    let operation = history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .ok_or_else(|| anyhow::anyhow!("cleanup operation not found"))?;
+    anyhow::ensure!(
+        operation.action == Action::Quarantine,
+        "recycle operations must be restored from Windows Recycle Bin"
+    );
+    let item = operation
+        .items
+        .iter()
+        .find(|item| item.item_id == item_id)
+        .ok_or_else(|| anyhow::anyhow!("cleanup history item not found"))?;
+    anyhow::ensure!(item.success, "failed cleanup items cannot be restored");
+    anyhow::ensure!(!item.restored, "cleanup item was already restored");
+    let entry = UndoEntry {
+        operation_id: operation.operation_id.clone(),
+        timestamp: operation.timestamp.clone(),
+        action: operation.action,
+        source: item.source.clone(),
+        destination: item.destination.clone(),
+        reason: operation.reason.clone(),
+    };
+    restore_quarantine(&entry, policy)?;
+    let restored_at = chrono::Utc::now().to_rfc3339();
+    append_json_line(
+        undo_log,
+        &RestoreRecordV2 {
+            version: 2,
+            event: "restore".into(),
+            operation_id: operation_id.into(),
+            item_id: item_id.into(),
+            restored_at: restored_at.clone(),
+        },
+    )?;
+    Ok(RestoreResult {
+        operation_id: operation_id.into(),
+        item_id: item_id.into(),
+        source: item.source.clone(),
+        restored: true,
+        restored_at,
+    })
 }
 
 fn comparable_path(path: &Path) -> String {
@@ -298,17 +581,24 @@ fn comparable_path(path: &Path) -> String {
     }
 }
 
+#[cfg(test)]
 fn write_log(undo_log: &Path, entries: &[UndoEntry]) -> anyhow::Result<()> {
-    if let Some(parent) = undo_log.parent() {
-        std::fs::create_dir_all(parent).ok();
+    for e in entries {
+        append_json_line(undo_log, e)?;
     }
-    let mut f = std::fs::OpenOptions::new()
+    Ok(())
+}
+
+fn append_json_line(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(undo_log)?;
-    for e in entries {
-        writeln!(f, "{}", serde_json::to_string(e)?)?;
-    }
+        .open(path)?;
+    writeln!(file, "{}", serde_json::to_string(value)?)?;
+    file.sync_data()?;
     Ok(())
 }
 
@@ -446,5 +736,73 @@ mod tests {
         let entry = report.results[0].entry.as_ref().unwrap();
         restore_quarantine(entry, &ProtectionPolicy::default()).unwrap();
         assert_eq!(std::fs::read(item.join("data.bin")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn quarantine_history_restores_by_operation_and_item_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let item = temp.path().join("safe-cache");
+        std::fs::create_dir(&item).unwrap();
+        std::fs::write(item.join("data.bin"), b"payload").unwrap();
+        let log = temp.path().join("undo.jsonl");
+        let report = execute_report(
+            &Plan {
+                action: Action::Quarantine,
+                paths: vec![item.clone()],
+                reason: "history test".into(),
+            },
+            false,
+            &log,
+            &temp.path().join("quarantine"),
+            &ProtectionPolicy::default(),
+        )
+        .unwrap();
+
+        let history = list_cleanup_history(&log).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].can_auto_restore);
+        assert_eq!(history[0].items[0].processed_bytes, 7);
+        let restored = restore_quarantine_item(
+            &log,
+            &report.operation_id,
+            &history[0].items[0].item_id,
+            &ProtectionPolicy::default(),
+        )
+        .unwrap();
+
+        assert!(restored.restored);
+        assert!(item.exists());
+        let history = list_cleanup_history(&log).unwrap();
+        assert!(history[0].items[0].restored);
+        assert!(!history[0].can_auto_restore);
+    }
+
+    #[test]
+    fn legacy_recycle_history_is_never_marked_app_restorable() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("undo.jsonl");
+        write_log(
+            &log,
+            &[UndoEntry {
+                operation_id: "legacy-recycle".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                action: Action::Recycle,
+                source: temp.path().join("already-recycled.bin"),
+                destination: None,
+                reason: "legacy".into(),
+            }],
+        )
+        .unwrap();
+
+        let history = list_cleanup_history(&log).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(!history[0].can_auto_restore);
+        assert!(restore_quarantine_item(
+            &log,
+            "legacy-recycle",
+            &history[0].items[0].item_id,
+            &ProtectionPolicy::default(),
+        )
+        .is_err());
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, Info, LoaderCircle, X } from 'lucide-react';
 import { api } from '../api';
+import { advisorConnectionStatus } from '../advisorConnection';
 import type { AdvisorSettings, AdvisorSettingsInput } from '../types';
 
 type Props = {
@@ -12,7 +13,8 @@ const defaults: AdvisorSettings = {
   base_url: 'https://api.openai.com/v1',
   model: 'gpt-4.1-mini',
   style: 'conservative',
-  timeout_seconds: 30,
+  timeout_seconds: 60,
+  redact_username_paths: true,
   configured: false,
 };
 
@@ -38,6 +40,7 @@ export function Settings({ onClose, onSaved }: Props) {
     model: settings.model.trim(),
     style: settings.style,
     timeout_seconds: settings.timeout_seconds,
+    redact_username_paths: settings.redact_username_paths,
   });
 
   const validate = () => {
@@ -53,8 +56,8 @@ export function Settings({ onClose, onSaved }: Props) {
     if (issue) { setStatus({ tone: 'error', message: issue }); return; }
     setTesting(true); setStatus(null);
     try {
-      await api.testAdvisor(payload());
-      setStatus({ tone: 'success', message: '连接成功，接口已返回有效响应。' });
+      const result = await api.testAdvisor(payload());
+      setStatus(advisorConnectionStatus(result));
     } catch (error) {
       setStatus({ tone: 'error', message: `连接失败：${String(error)}` });
     } finally {
@@ -87,6 +90,7 @@ export function Settings({ onClose, onSaved }: Props) {
 
         <div className="settings-body" aria-busy={loading}>
           <div className="data-notice"><Info size={16} /><span>只发送目录路径、大小、文件数和扩展名分布；不会读取或上传文件内容。</span></div>
+          {!loading && !settings.configured && <div className="data-notice"><Info size={16} /><span>出于安全原因，品牌升级不会读取旧版凭据；如曾配置过 AI，请重新输入 API Key。</span></div>}
 
           <label className="form-field">
             <span>Base URL</span>
@@ -119,6 +123,11 @@ export function Settings({ onClose, onSaved }: Props) {
               <div className="suffix-field"><input type="number" min={5} max={120} value={settings.timeout_seconds} onChange={(event) => setSettings({ ...settings, timeout_seconds: Number(event.target.value) })} disabled={loading} /><span>秒</span></div>
             </label>
           </div>
+
+          <label className="privacy-toggle">
+            <input type="checkbox" checked={settings.redact_username_paths} onChange={(event) => setSettings({ ...settings, redact_username_paths: event.target.checked })} disabled={loading} />
+            <span><strong>隐藏用户名路径</strong><small>发送给 AI 时将当前用户根路径替换为 %USERPROFILE%</small></span>
+          </label>
 
           {status && <div className={`form-status ${status.tone}`}>{status.tone === 'success' && <CheckCircle2 size={16} />}<span>{status.message}</span></div>}
         </div>

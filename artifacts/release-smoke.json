@@ -1,0 +1,9 @@
+{
+  "path": "C:\\Users\\Administrator\\Documents\\磁盘清理\\target\\disklens-brand\\release\\DiskLens.exe",
+  "sha256": "11E550010479E7C104945714108A6561CA6AB4CE7C60AC7016B39359B6E604CB",
+  "pid": 29052,
+  "process_name": "DiskLens",
+  "main_window_title": "DiskLens · 盘鉴",
+  "started_at": "2026-07-15T05:50:54.2970013+08:00",
+  "smoke_result": "process stayed alive for 5 seconds and exposed the expected window title; process was then stopped"
+}

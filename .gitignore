@@ -46,10 +46,19 @@ apps/desktop/vite.config.js
 apps/desktop/vite.config.d.ts
 **/tsconfig.tsbuildinfo
 
-# Pinkbin local data
+# DiskLens local data (legacy names stay ignored for safe upgrades)
+.disklens/
 .pinkbin/
 .diskwise/
+disklens.local.json
 pinkbin.local.json
+
+# Local handoffs and generated/replaced release intermediates
+docs/handoffs/
+artifacts/brand-sources/
+artifacts/installer/Pinkbin_*.msi
+artifacts/installer/Pinkbin_*-setup.exe
+artifacts/installer/SHA256SUMS.txt
 
 # Generated icon source (produced by scripts/generate-icon.ps1)
 apps/desktop/src-tauri/icon-source.png

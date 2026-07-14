@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X, Trash2, Loader2, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
 import { formatBytes } from '../format';
@@ -29,7 +29,7 @@ interface DryRunPreview {
 
 const DRY_RUN_SAMPLE_CAP = 80;
 
-const SCOPE_DAYS_STORAGE_KEY = 'pinkbin.scopeDays';
+const SCOPE_DAYS_STORAGE_KEY = 'disklens.scopeDays';
 
 function readScopeDaysAll(): Record<string, Record<string, number>> {
   try {
@@ -152,7 +152,7 @@ export function CleanupModal({ scaffold: sc, matches, onClose, onCleaned }: Prop
     return [...out].sort();
   }, [matches]);
   const [selectedWxids, setSelectedWxids] = useState<Set<string>>(() => new Set(wxids));
-  useEffect(() => { setSelectedWxids(new Set(wxids)); }, [wxids.join('|')]);
+  useEffect(() => { setSelectedWxids(new Set(wxids)); }, [wxids]);
   const wxidFilterArg = wxids.length > 0 && selectedWxids.size < wxids.length
     ? [...selectedWxids]
     : undefined;
@@ -230,7 +230,7 @@ export function CleanupModal({ scaffold: sc, matches, onClose, onCleaned }: Prop
   // honor the days filter (i.e. they describe what would actually be cleaned).
   // `totalBytes` / `totalFiles` ignore the days filter — used to show users
   // "you have 12 GB of videos · 0 GB exceed retention" instead of just "空".
-  const bytesForScope = (id: string) => scopeSizes?.find((r) => r.scope_id === id)?.bytes ?? 0;
+  const bytesForScope = useCallback((id: string) => scopeSizes?.find((r) => r.scope_id === id)?.bytes ?? 0, [scopeSizes]);
   const filesForScope = (id: string) => scopeSizes?.find((r) => r.scope_id === id)?.file_count ?? 0;
   const totalBytesForScope = (id: string) => scopeSizes?.find((r) => r.scope_id === id)?.total_bytes ?? 0;
   const totalFilesForScope = (id: string) => scopeSizes?.find((r) => r.scope_id === id)?.total_files ?? 0;
@@ -238,7 +238,7 @@ export function CleanupModal({ scaffold: sc, matches, onClose, onCleaned }: Prop
   const sortedMediaScopes = useMemo(() => {
     const list = visibleScopes.filter((s) => s.category === 'media');
     return [...list].sort((a, b) => bytesForScope(b.id) - bytesForScope(a.id));
-  }, [visibleScopes, scopeSizes]);
+  }, [bytesForScope, visibleScopes]);
 
   const cacheScopes = visibleScopes.filter((s) => (s.category ?? 'cache') === 'cache');
   const backupScopes = visibleScopes.filter((s) => s.category === 'backup');
@@ -282,7 +282,7 @@ export function CleanupModal({ scaffold: sc, matches, onClose, onCleaned }: Prop
       if (b > 0) { count += 1; bytes += b; }
     }
     return { count, bytes };
-  }, [isConda, selectedEnvs, condaEnvs, selectedScopes, scopeSizes]);
+  }, [bytesForScope, condaEnvs, isConda, selectedEnvs, selectedScopes]);
 
   // ── Execute ──
   const execute = async () => {
@@ -344,7 +344,7 @@ export function CleanupModal({ scaffold: sc, matches, onClose, onCleaned }: Prop
           for (const m of matches) {
             tasks.push(
               api.executeScope(sc.id, scopeId, m.path, true, days, wxidFilterArg).catch((e) => {
-                console.warn(`[pinkbin] dry-run ${sc.id}/${scopeId} on ${m.path} failed:`, e);
+                console.warn(`[disklens] dry-run ${sc.id}/${scopeId} on ${m.path} failed:`, e);
                 return [] as { source: string }[];
               }),
             );
@@ -409,7 +409,7 @@ export function CleanupModal({ scaffold: sc, matches, onClose, onCleaned }: Prop
             tasks.push(
               api.executeScope(sc.id, scopeId, m.path, false, days, wxidFilterArg).then(
                 (entries) => { totalEntries += entries.length; },
-                (e) => { console.warn(`[pinkbin] executeScope ${sc.id}/${scopeId} on ${m.path} failed:`, e); },
+                (e) => { console.warn(`[disklens] executeScope ${sc.id}/${scopeId} on ${m.path} failed:`, e); },
               ),
             );
           }

@@ -1,0 +1,14 @@
+{
+  "attempted_at": "2026-07-14T20:50:00+08:00",
+  "executable_path": "C:\\Users\\Administrator\\Documents\\磁盘清理\\target\\debug\\pinkbin.exe",
+  "executable_sha256": "C3A6CE0C15B11ED58EC75A7639DCDCC4ADCC8B17F8D39479832AB4E404F231FE",
+  "pid": 61540,
+  "window_title": "Pinkbin",
+  "fixture": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\Pinkbin-E2E-Functional-Gaps",
+  "result": "blocked",
+  "blocking_step": "native-folder-dialog",
+  "error": "timeout waiting for native folder selection after 180 seconds",
+  "computer_use_error": "0x80004002 (interface not supported)",
+  "react_state_injection_used": false,
+  "process_stopped_after_failure": true
+}

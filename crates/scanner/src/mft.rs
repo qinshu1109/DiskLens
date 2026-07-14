@@ -252,6 +252,12 @@ where
     ensure_not_cancelled(cancelled)?;
     let record_size = ntfs.file_record_size() as usize;
     let sector_size = ntfs.sector_size() as usize;
+    if record_size < 512 || !record_size.is_power_of_two() || record_size > 1024 * 1024 {
+        anyhow::bail!("unsupported NTFS file record size: {record_size}");
+    }
+    if sector_size < 512 || !sector_size.is_power_of_two() {
+        anyhow::bail!("unsupported NTFS sector size: {sector_size}");
+    }
 
     let mft_file = ntfs
         .file(&mut reader, KnownNtfsFileRecordNumber::MFT as u64)
@@ -345,8 +351,12 @@ where
     for (parent_frn, stats) in direct_files {
         if let Some(directory) = directories.get_mut(&parent_frn) {
             directory.direct = stats;
+        } else if parent_frn >= 16 {
+            anyhow::bail!("missing MFT parent directory FRN {parent_frn} for file records");
         }
     }
+
+    validate_directory_parent_chains(&directories)?;
 
     let links: Vec<(u64, u64)> = directories
         .iter()
@@ -361,6 +371,8 @@ where
         if frn != parent_frn {
             if let Some(parent) = directories.get_mut(&parent_frn) {
                 parent.children.push(frn);
+            } else if parent_frn >= 16 {
+                anyhow::bail!("missing MFT parent directory FRN {parent_frn} for directory {frn}");
             }
         }
     }
@@ -403,7 +415,7 @@ fn parse_record(record: &mut [u8], sector_size: usize) -> anyhow::Result<Option<
         return Ok(None);
     }
     if !apply_update_sequence_fixup(record, sector_size) {
-        return Ok(None);
+        anyhow::bail!("invalid MFT update sequence fixup");
     }
     let flags = read_u16(record, 0x16).unwrap_or(0);
     if flags & 1 == 0 {
@@ -435,10 +447,7 @@ fn parse_record(record: &mut [u8], sector_size: usize) -> anyhow::Result<Option<
 
         if attribute_type == FILE_NAME_ATTRIBUTE && !non_resident {
             if let Some(candidate) = parse_file_name_attribute(record, offset, attribute_len) {
-                if best_name
-                    .as_ref()
-                    .is_none_or(|(rank, _, _, _)| candidate.0 > *rank)
-                {
+                if is_better_file_name(best_name.as_ref(), &candidate) {
                     best_name = Some(candidate);
                 }
             }
@@ -477,15 +486,19 @@ fn apply_update_sequence_fixup(record: &mut [u8], sector_size: usize) -> bool {
     let Some(update_count) = read_u16(record, 6).map(usize::from) else {
         return false;
     };
-    if update_count < 2 || update_offset + update_count * 2 > record.len() {
+    let expected_count = record.len().div_ceil(sector_size).saturating_add(1);
+    if update_count != expected_count || update_offset + update_count * 2 > record.len() {
         return false;
     }
     let update_sequence = [record[update_offset], record[update_offset + 1]];
     for index in 1..update_count {
-        let Some(trailer) = index
+        let Some(sector_end) = index
             .checked_mul(sector_size)
-            .and_then(|position| position.checked_sub(2))
+            .map(|position| position.min(record.len()))
         else {
+            return false;
+        };
+        let Some(trailer) = sector_end.checked_sub(2) else {
             return false;
         };
         if trailer + 2 > record.len()
@@ -501,6 +514,50 @@ fn apply_update_sequence_fixup(record: &mut [u8], sector_size: usize) -> bool {
         record[trailer..trailer + 2].copy_from_slice(&replacement);
     }
     true
+}
+
+fn is_better_file_name(
+    current: Option<&(u8, String, u64, u64)>,
+    candidate: &(u8, String, u64, u64),
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    candidate.0 > current.0
+        || (candidate.0 == current.0
+            && (candidate.2, candidate.1.to_lowercase(), &candidate.1)
+                < (current.2, current.1.to_lowercase(), &current.1))
+}
+
+fn validate_directory_parent_chains(
+    directories: &HashMap<u64, DirectoryEntry>,
+) -> anyhow::Result<()> {
+    for &start in directories.keys() {
+        let mut current = start;
+        let mut seen = HashSet::new();
+        loop {
+            if current == ROOT_FRN {
+                break;
+            }
+            if !seen.insert(current) {
+                anyhow::bail!("MFT directory cycle at FRN {current}");
+            }
+            let entry = directories
+                .get(&current)
+                .ok_or_else(|| anyhow!("missing MFT directory FRN {current}"))?;
+            if entry.parent_frn < 16 && entry.parent_frn != ROOT_FRN {
+                break;
+            }
+            if !directories.contains_key(&entry.parent_frn) {
+                anyhow::bail!(
+                    "missing MFT parent directory FRN {} for directory {current}",
+                    entry.parent_frn
+                );
+            }
+            current = entry.parent_frn;
+        }
+    }
+    Ok(())
 }
 
 fn parse_file_name_attribute(
@@ -828,6 +885,99 @@ mod tests {
         assert_eq!(parsed.parent_frn, 5);
         assert_eq!(parsed.own_size, 0);
         assert!(parsed.is_dir);
+    }
+
+    #[test]
+    fn damaged_update_sequence_trailer_rejects_the_record_instead_of_silently_skipping_it() {
+        let mut record = raw_record("damaged.bin", 42, false, 4);
+        record[1022] ^= 0xff;
+
+        let error = parse_record(&mut record, 512).unwrap_err();
+
+        assert!(error.to_string().contains("update sequence"));
+    }
+
+    #[test]
+    fn update_sequence_fixup_supports_4096_byte_sectors() {
+        let mut record = vec![0_u8; 4096];
+        record[0..4].copy_from_slice(b"FILE");
+        write_u16(&mut record, 4, 0x30);
+        write_u16(&mut record, 6, 2);
+        record[0x30..0x32].copy_from_slice(&[0xaa, 0xbb]);
+        record[0x32..0x34].copy_from_slice(&[0x11, 0x22]);
+        record[4094..4096].copy_from_slice(&[0xaa, 0xbb]);
+
+        assert!(apply_update_sequence_fixup(&mut record, 4096));
+        assert_eq!(&record[4094..4096], &[0x11, 0x22]);
+    }
+
+    #[test]
+    fn update_sequence_fixup_rejects_an_incomplete_sector_count() {
+        let mut record = raw_record("count.bin", 42, false, 4);
+        write_u16(&mut record, 6, 2);
+
+        assert!(!apply_update_sequence_fixup(&mut record, 512));
+    }
+
+    #[test]
+    fn same_rank_hard_link_names_have_a_deterministic_parent_and_name() {
+        let current = (3, "zeta.bin".to_string(), 42, 4);
+        let lower_parent = (3, "alpha.bin".to_string(), 41, 4);
+        let same_parent_lower_name = (3, "alpha.bin".to_string(), 42, 4);
+
+        assert!(is_better_file_name(Some(&current), &lower_parent));
+        assert!(is_better_file_name(Some(&current), &same_parent_lower_name));
+        assert!(!is_better_file_name(Some(&lower_parent), &current));
+    }
+
+    #[test]
+    fn missing_directory_parent_and_parent_cycles_are_rejected() {
+        let mut missing = HashMap::new();
+        missing.insert(
+            ROOT_FRN,
+            DirectoryEntry {
+                parent_frn: ROOT_FRN,
+                ..DirectoryEntry::default()
+            },
+        );
+        missing.insert(
+            20,
+            DirectoryEntry {
+                parent_frn: 99,
+                ..DirectoryEntry::default()
+            },
+        );
+        assert!(validate_directory_parent_chains(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("missing MFT parent"));
+
+        let mut cycle = HashMap::new();
+        cycle.insert(
+            ROOT_FRN,
+            DirectoryEntry {
+                parent_frn: ROOT_FRN,
+                ..DirectoryEntry::default()
+            },
+        );
+        cycle.insert(
+            20,
+            DirectoryEntry {
+                parent_frn: 21,
+                ..DirectoryEntry::default()
+            },
+        );
+        cycle.insert(
+            21,
+            DirectoryEntry {
+                parent_frn: 20,
+                ..DirectoryEntry::default()
+            },
+        );
+        assert!(validate_directory_parent_chains(&cycle)
+            .unwrap_err()
+            .to_string()
+            .contains("cycle"));
     }
 
     #[test]

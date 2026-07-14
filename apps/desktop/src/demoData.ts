@@ -10,6 +10,7 @@ function directory(
   options: Partial<DirectorySummary> = {},
 ): DirectorySummary {
   return {
+    kind: 'directory',
     name,
     path,
     size: Math.round(sizeGiB * gib),
@@ -25,6 +26,19 @@ function directory(
     related_application: null,
     protected: false,
     protection_reason: null,
+    extension: null,
+    risk_assessment: {
+      level: 'unknown',
+      source: 'unknown',
+      reason: '演示数据',
+      confidence: 'low',
+      analyzed_at: null,
+      evidence_hash: null,
+      stale: false,
+    },
+    cleanup_scope: 'specific_items',
+    evidence_hash: null,
+    error: null,
     ...options,
   };
 }
@@ -92,14 +106,23 @@ export const DEMO_SCAN_RESULT: ScanResult = {
 };
 
 export const DEMO_ADVICE: AdvisorResponse = {
-  what: '这是微信桌面端保存聊天图片、视频、文件和缓存的目录。',
+  summary: '这是微信桌面端保存聊天图片、视频、文件和缓存的目录。',
   category: '通讯应用数据',
-  safe_to_delete: false,
-  risk: 'medium',
-  action: 'recycle',
-  reasoning: '建议只处理可再生成的缓存和已经确认不再需要的大文件，不要整体删除聊天数据目录。',
-  needs_inspection: true,
+  risk_level: 'medium',
+  confidence: 'medium',
+  can_delete_whole_directory: false,
+  safe_items: [],
+  keep_items: ['聊天记录', '原始图片与文件'],
+  possible_effects: ['清理错误可能导致历史附件不可用'],
+  recommended_actions: ['只选择已确认的具体缓存项'],
+  estimated_reclaimable_bytes: null,
+  requires_manual_review: true,
+  evidence_notes: ['根据目录名与扩展名分布'],
+  warnings: [],
   suggested_scaffold: 'wechat',
+  response_language: 'zh-CN',
+  structured_output: true,
+  response_mode: 'structured_json',
 };
 
 export const DEMO_VOLUME = {

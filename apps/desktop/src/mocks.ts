@@ -1,4 +1,4 @@
-import type { Node, Scaffold, AdvisorRequest, AdvisorResponse, CleanupReport, Plan, SteamInventory, WorkshopItem } from './types';
+import type { Node, Scaffold, AdvisorResponse, AnalyzeDirectoryResult, CleanupReport, Plan, SteamInventory, WorkshopItem } from './types';
 
 const GB = 1024 ** 3;
 
@@ -280,32 +280,29 @@ export async function inspect(path: string, n: number): Promise<string[]> {
   return Array.from({ length: Math.min(n, 12) }, (_, i) => `${path}\\sample_${i + 1}.bin`);
 }
 
-export async function advise(req: AdvisorRequest): Promise<AdvisorResponse> {
-  return cannedAdvice(req);
-}
-
-async function cannedAdvice(req: AdvisorRequest): Promise<AdvisorResponse> {
+export async function analyzeDirectory(requestId: string, path: string, question: string): Promise<AnalyzeDirectoryResult> {
   await wait(900);
-  const p = req.path.toLowerCase();
-  if (p.includes('windows\\winsxs')) {
-    return { what: 'Windows 组件存储（WinSxS）', category: 'system', safe_to_delete: false, risk: 'high', action: 'keep', reasoning: '系统更新需要的硬链接库；不要直接删，用 dism 清理。', needs_inspection: false };
-  }
-  if (p.includes('windows')) {
-    return { what: 'Windows 系统目录', category: 'system', safe_to_delete: false, risk: 'high', action: 'keep', reasoning: '系统核心，绝对不要删。', needs_inspection: false };
-  }
-  if (p.includes('program files')) {
-    return { what: '已安装应用程序', category: 'app_cache', safe_to_delete: false, risk: 'high', action: 'keep', reasoning: '应该用控制面板卸载，不要直接删整个文件夹。', needs_inspection: false };
-  }
-  if (p.includes('recovery')) {
-    return { what: 'Windows 恢复分区数据', category: 'system', safe_to_delete: false, risk: 'high', action: 'keep', reasoning: '出问题时用来重置系统的，留着。', needs_inspection: false };
-  }
-  if (p.includes('eastmoney')) {
-    return { what: '东方财富 Choice 数据', category: 'app_cache', safe_to_delete: true, risk: 'medium', action: 'recycle', reasoning: '看起来是金融客户端的本地数据库；如果你不再用 Choice 终端可清，否则保留。', needs_inspection: true };
-  }
-  if (p.includes('locallow')) {
-    return { what: '低权限 App 数据', category: 'app_cache', safe_to_delete: true, risk: 'low', action: 'recycle', reasoning: '通常是 Edge/IE 沙盒数据，可清。', needs_inspection: false };
-  }
-  return { what: '（演示数据）未配置 AI Key 时使用预设回答', category: 'unknown', safe_to_delete: false, risk: 'medium', action: 'keep', reasoning: '在右上角设置里填 OpenAI / Anthropic / Ollama 的 key 后，就能拿到真正的 AI 判断。', needs_inspection: true };
+  const protectedPath = /\\windows|\\program files|\\recovery/i.test(path);
+  const response: AdvisorResponse = {
+    summary: protectedPath ? '这是受保护的系统或应用目录。' : `演示回答：${question}`,
+    category: protectedPath ? 'system' : 'unknown',
+    risk_level: protectedPath ? 'protected' : 'unknown',
+    confidence: protectedPath ? 'high' : 'low',
+    can_delete_whole_directory: false,
+    safe_items: [],
+    keep_items: protectedPath ? ['整个目录'] : [],
+    possible_effects: protectedPath ? ['可能影响系统或应用运行'] : [],
+    recommended_actions: ['先在真实 Tauri 应用中建立证据'],
+    estimated_reclaimable_bytes: null,
+    requires_manual_review: true,
+    evidence_notes: [],
+    warnings: ['当前是开发预览回答'],
+    suggested_scaffold: null,
+    response_language: 'zh-CN',
+    structured_output: true,
+    response_mode: 'structured_json',
+  };
+  return { request_id: requestId, path, evidence_hash: 'mock-evidence', response };
 }
 
 export async function execute(plan: Plan, dryRun: boolean): Promise<CleanupReport> {

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Pinkbin",
-  "version": "0.1.2",
-  "identifier": "dev.pinkbin.app",
+  "productName": "DiskLens",
+  "version": "0.1.3",
+  "identifier": "io.github.qinshu1109.disklens",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Pinkbin",
+        "title": "DiskLens · 盘鉴",
         "label": "main",
         "width": 1280,
         "height": 800,
@@ -20,7 +20,7 @@
         "minHeight": 600,
         "decorations": false,
         "resizable": true,
-        "dragDropEnabled": false
+        "dragDropEnabled": true
       }
     ],
     "security": { "csp": null }
@@ -30,7 +30,12 @@
     "targets": "all",
     "category": "Utility",
     "shortDescription": "Disk analyzer with AI advisor and per-app cleanup scaffolds",
-    "longDescription": "Pinkbin scans your disk, walks you through every large folder, and lets you safely clean caches with per-app scaffolds and an AI advisor.",
+    "longDescription": "DiskLens scans local disks, explains large folders with verifiable metadata, and reviews safe cleanup scopes before any action.",
+    "windows": {
+      "wix": {
+        "upgradeCode": "a1bb0bea-328e-506a-b864-622ff1aa6a21"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

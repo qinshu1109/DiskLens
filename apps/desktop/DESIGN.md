@@ -1,5 +1,5 @@
 ---
-name: "PROJECT NAME"
+name: "DiskLens"
 description: "Windows disk analysis and safe cleanup workspace"
 colors:
   primary: "#3478F6"
@@ -52,7 +52,7 @@ components:
     padding: "9px 12px"
 ---
 
-# Design System: PROJECT NAME
+# Design System: DiskLens
 
 ## 1. Overview
 
@@ -139,4 +139,3 @@ The application is flat by default. Borders and background layers establish stru
 - **Don't** use glassmorphism, gradients, glow, 3D icons, decorative motion, or custom scrollbars.
 - **Don't** allow AI advice to execute deletion or visually override a protected-path block.
 - **Don't** add colored side-stripe borders, gradient text, or oversized rounded containers.
-

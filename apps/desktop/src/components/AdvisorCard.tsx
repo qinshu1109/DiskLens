@@ -1,8 +1,6 @@
-import { ShieldCheck, ShieldAlert, ShieldX, Loader2, Trash2, FolderInput, X } from 'lucide-react';
-import { useState } from 'react';
-import type { Node, AdvisorResponse, Plan } from '../types';
+import { ShieldCheck, ShieldAlert, ShieldX, Loader2, X } from 'lucide-react';
+import type { Node, AdvisorResponse } from '../types';
 import { formatBytes } from '../format';
-import { api } from '../api';
 
 type Props = {
   node: Node;
@@ -13,37 +11,18 @@ type Props = {
 };
 
 export function AdvisorCard({ node, advice, onComplete, onSkip, onInspect }: Props) {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
+  void onComplete;
 
   const ShieldIcon = !advice
     ? Loader2
-    : advice.risk === 'low'
+    : advice.risk_level === 'safe' || advice.risk_level === 'low'
       ? ShieldCheck
-      : advice.risk === 'medium'
+      : advice.risk_level === 'medium'
         ? ShieldAlert
         : ShieldX;
 
   const accent =
-    advice?.risk === 'low' ? '#ffa3c7' : advice?.risk === 'medium' ? '#ffb37a' : advice?.risk === 'high' ? '#ff5d7a' : '#a17a8d';
-
-  const act = async (action: 'recycle' | 'quarantine' | 'delete') => {
-    setBusy(true);
-    setErr(null);
-    try {
-      const plan: Plan = {
-        action,
-        paths: [node.path],
-        reason: advice?.reasoning ?? `Pinkbin auto-walk: ${node.path}`,
-      };
-      await api.execute(plan, false);
-      onComplete(node.size);
-    } catch (e: unknown) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+    advice?.risk_level === 'safe' || advice?.risk_level === 'low' ? '#4b9b72' : advice?.risk_level === 'medium' ? '#d1903a' : advice?.risk_level === 'high' || advice?.risk_level === 'protected' ? '#c95c5c' : '#7b8797';
 
   return (
     <div className="card" style={{ borderColor: accent }}>
@@ -66,24 +45,17 @@ export function AdvisorCard({ node, advice, onComplete, onSkip, onInspect }: Pro
         <div className="card-body muted">AI 思考中…</div>
       ) : (
         <>
-          <div className="card-what"><strong>这是什么：</strong> {advice.what}</div>
-          <div className="card-reason">{advice.reasoning}</div>
-          {advice.needs_inspection && (
+          <div className="card-what"><strong>这是什么：</strong> {advice.summary}</div>
+          {advice.recommended_actions.length > 0 && <div className="card-reason">{advice.recommended_actions.join('；')}</div>}
+          {advice.requires_manual_review && (
             <button className="ghost full" onClick={onInspect}>让 AI 看更深（抽样子路径再判一次）</button>
           )}
         </>
       )}
 
-      {err && <div className="error">{err}</div>}
-
       <div className="card-actions">
-        <button className="primary" disabled={busy || !advice} onClick={() => act('recycle')}>
-          <Trash2 size={14} /> 进回收站（{formatBytes(node.size)}）
-        </button>
-        <button className="secondary" disabled={busy || !advice} onClick={() => act('quarantine')}>
-          <FolderInput size={14} /> 隔离
-        </button>
-        <button className="ghost" disabled={busy} onClick={onSkip}>保留</button>
+        <button className="primary" disabled>需在 V2 清理范围中选择具体项</button>
+        <button className="ghost" onClick={onSkip}>保留</button>
       </div>
     </div>
   );

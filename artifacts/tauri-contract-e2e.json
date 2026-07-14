@@ -1,0 +1,11 @@
+{
+  "executable_transport": "real Tauri IPC via WebView2 CDP",
+  "fixture": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\Pinkbin-E2E-Functional-Gaps",
+  "root_entries": 4,
+  "third_level_files": 2,
+  "chat_messages_after_restart": 3,
+  "cleanup_operation_id": "1784032656931675300-84348",
+  "quarantine_restored_after_restart": true,
+  "source_reappeared": true,
+  "completed_at": "2026-07-14T12:37:43.039Z"
+}

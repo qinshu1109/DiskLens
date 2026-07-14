@@ -5,7 +5,16 @@ import { useStore } from '../store';
 import { AdvisorCard } from './AdvisorCard';
 import { ScaffoldPanel } from './ScaffoldPanel';
 import { formatBytes } from '../format';
-import type { AdvisorRequest } from '../types';
+import type { AdvisorResponse } from '../types';
+
+function unavailableAdvice(error: unknown): AdvisorResponse {
+  return {
+    summary: String(error), category: 'unknown', risk_level: 'unknown', confidence: 'low', can_delete_whole_directory: false,
+    safe_items: [], keep_items: [], possible_effects: [], recommended_actions: [], estimated_reclaimable_bytes: null,
+    requires_manual_review: true, evidence_notes: [], warnings: ['AI 分析不可用'], suggested_scaffold: null,
+    response_language: 'zh-CN', structured_output: false, response_mode: 'text_fallback',
+  };
+}
 
 export function AutoWalk() {
   const walk = useStore((s) => s.walkQueue);
@@ -25,28 +34,15 @@ export function AutoWalk() {
     patch(i, { status: 'advising' });
     (async () => {
       try {
-        const totalBytes = item.node.size || 1;
-        const top = item.node.top_extensions
-          .slice(0, 6)
-          .map((e) => ({ ext: e.ext, share: e.bytes / totalBytes }));
-        const samples = await api.inspect(item.node.path, 20).catch(() => [] as string[]);
-        const req: AdvisorRequest = {
-          path: item.node.path,
-          size_bytes: item.node.size,
-          file_count: item.node.file_count,
-          top_extensions: top,
-          sample_paths: samples,
-          neighbors: item.node.children.slice(0, 6).map((c) => c.name),
-          scaffold_hint: item.scaffoldId ?? null,
-        };
-        const advice = await api.advise(req);
+        const result = await api.analyzeDirectory(crypto.randomUUID(), item.node.path, '能删吗？', [], [item.node.path]);
+        const advice = result.response;
         if (!cancelled) patch(i, { advice, status: 'ready' });
       } catch (e) {
-        if (!cancelled) patch(i, { status: 'ready', advice: { what: 'Advisor unavailable', category: 'unknown', safe_to_delete: false, risk: 'medium', action: 'keep', reasoning: String(e), needs_inspection: false } });
+        if (!cancelled) patch(i, { status: 'ready', advice: unavailableAdvice(e) });
       }
     })();
     return () => { cancelled = true; };
-  }, [i, item, scaffold]);
+  }, [i, item, patch, scaffold]);
 
   if (!item) {
     return (
@@ -83,18 +79,14 @@ export function AutoWalk() {
           onComplete={(b) => { addReclaimed(b); patch(i, { status: 'done' }); advance(); }}
           onSkip={() => { patch(i, { status: 'skipped' }); advance(); }}
           onInspect={async () => {
-            const samples = await api.inspect(item.node.path, 50);
-            const totalBytes = item.node.size || 1;
-            const advice = await api.advise({
-              path: item.node.path,
-              size_bytes: item.node.size,
-              file_count: item.node.file_count,
-              top_extensions: item.node.top_extensions.slice(0, 6).map((e) => ({ ext: e.ext, share: e.bytes / totalBytes })),
-              sample_paths: samples,
-              neighbors: item.node.children.slice(0, 12).map((c) => c.name),
-              scaffold_hint: item.scaffoldId ?? null,
-            });
-            patch(i, { advice });
+            const result = await api.analyzeDirectory(
+              crypto.randomUUID(),
+              item.node.path,
+              '重新分析',
+              [],
+              [item.node.path],
+            );
+            patch(i, { advice: result.response });
           }}
         />
       )}

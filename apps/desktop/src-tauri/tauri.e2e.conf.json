@@ -1,0 +1,23 @@
+{
+  "identifier": "io.github.qinshu1109.disklens.e2e",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "DiskLens · 盘鉴",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 600,
+        "decorations": false,
+        "resizable": true,
+        "dragDropEnabled": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=9223",
+        "dataDirectory": "disklens-e2e-webview"
+      }
+    ]
+  },
+  "bundle": {
+    "active": false
+  }
+}

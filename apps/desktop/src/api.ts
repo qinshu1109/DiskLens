@@ -2,15 +2,24 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   Node,
   ScanResult,
-  DirectoryPage,
+  EntryPage,
+  EntrySort,
   Scaffold,
-  AdvisorRequest,
-  AdvisorResponse,
+  AdvisorMessage,
+  AnalyzeDirectoryResult,
+  DirectoryEvidence,
+  ChatSession,
+  AdvisorConnectionTestResult,
   AdvisorSettings,
   AdvisorSettingsInput,
   Plan,
   UndoEntry,
   CleanupReport,
+  CleanupCandidateInput,
+  CleanupExecutionResult,
+  CleanupOperation,
+  CleanupPreview,
+  RestoreResult,
   CondaEnv,
   SteamInventory,
   WorkshopItem,
@@ -25,9 +34,9 @@ export const api = {
   cancelScan: () =>
     isTauri ? invoke<boolean>('cancel_scan') : Promise.resolve(false),
 
-  listDirectories: (parentPath: string | null, query: string, offset: number, limit: number) =>
+  listEntries: (parentPath: string, query: string, includeFiles: boolean, offset: number, limit: number, sort: EntrySort) =>
     isTauri
-      ? invoke<DirectoryPage>('list_directories', { parentPath, query, offset, limit })
+      ? invoke<EntryPage>('list_entries', { parentPath, query, includeFiles, offset, limit, sort })
       : mockScanResult(parentPath ?? '').then((result) => result.page),
 
   listScaffolds: () =>
@@ -54,33 +63,39 @@ export const api = {
       : mocks.scopeSizes(scaffoldId, rootPath),
 
   executeScope: (
-    scaffoldId: string,
-    scopeId: string,
-    rootPath: string,
-    dryRun: boolean,
-    olderThanDays?: number,
-    wxidFilter?: string[],
-    envFilter?: string[],
-  ) =>
-    isTauri
-      ? invoke<UndoEntry[]>('execute_scope', {
-          scaffoldId,
-          scopeId,
-          rootPath,
-          dryRun,
-          olderThanDays: olderThanDays ?? null,
-          wxidFilter: wxidFilter ?? null,
-          envFilter: envFilter ?? null,
-        })
-      : Promise.resolve([] as UndoEntry[]),
+    _scaffoldId: string,
+    _scopeId: string,
+    _rootPath: string,
+    _dryRun: boolean,
+    _olderThanDays?: number,
+    _wxidFilter?: string[],
+    _envFilter?: string[],
+  ) => Promise.reject(new Error('旧版 scope 直执行路径已禁用；请使用 V2 安全清理预览')) as Promise<UndoEntry[]>,
 
   listCondaEnvs: (condaRoot: string) =>
     isTauri
       ? invoke<CondaEnv[]>('list_conda_envs', { condaRoot })
       : Promise.resolve([] as CondaEnv[]),
 
-  advise: (req: AdvisorRequest) =>
-    isTauri ? invoke<AdvisorResponse>('advise', { req }) : mocks.advise(req),
+  buildDirectoryEvidence: (path: string) =>
+    isTauri ? invoke<DirectoryEvidence>('build_directory_evidence', { path }) : Promise.reject(new Error('请在 Tauri 应用中建立目录证据')),
+
+  analyzeDirectory: (requestId: string, path: string, question: string, history: AdvisorMessage[], contextPaths: string[]) =>
+    isTauri
+      ? invoke<AnalyzeDirectoryResult>('analyze_directory', { requestId, path, question, history, contextPaths })
+      : mocks.analyzeDirectory(requestId, path, question),
+
+  cancelAdvisor: (requestId: string) =>
+    isTauri ? invoke<boolean>('cancel_advisor', { requestId }) : Promise.resolve(true),
+
+  loadChatSessions: () =>
+    isTauri ? invoke<ChatSession[]>('load_chat_sessions') : Promise.resolve([] as ChatSession[]),
+
+  saveChatSession: (session: ChatSession) =>
+    isTauri ? invoke<void>('save_chat_session', { session }) : Promise.resolve(),
+
+  clearChatSession: (path: string) =>
+    isTauri ? invoke<void>('clear_chat_session', { path }) : Promise.resolve(),
 
   inspect: (path: string, sampleCount: number) =>
     isTauri ? invoke<string[]>('inspect_path', { path, sampleCount }) : mocks.inspect(path, sampleCount),
@@ -91,8 +106,26 @@ export const api = {
   openRecycleBin: () =>
     isTauri ? invoke<void>('open_recycle_bin') : Promise.resolve(),
 
-  execute: (plan: Plan, dryRun: boolean) =>
-    isTauri ? invoke<CleanupReport>('execute_plan', { plan, dryRun }) : mocks.execute(plan, dryRun),
+  previewCleanup: (items: CleanupCandidateInput[], action: 'recycle' | 'quarantine') =>
+    isTauri
+      ? invoke<CleanupPreview>('preview_cleanup', { items, action })
+      : Promise.reject(new Error('清理预览只能在 Tauri 应用中执行')),
+
+  executeCleanup: (previewId: string) =>
+    isTauri
+      ? invoke<CleanupExecutionResult>('execute_cleanup', { previewId })
+      : Promise.reject(new Error('清理只能在 Tauri 应用中执行')),
+
+  listCleanupHistory: () =>
+    isTauri ? invoke<CleanupOperation[]>('list_cleanup_history') : Promise.resolve([]),
+
+  restoreQuarantine: (operationId: string, itemId: string) =>
+    isTauri
+      ? invoke<RestoreResult>('restore_quarantine', { operationId, itemId })
+      : Promise.reject(new Error('隔离恢复只能在 Tauri 应用中执行')),
+
+  execute: (_plan: Plan, _dryRun: boolean) =>
+    Promise.reject(new Error('任意路径清理已禁用；请使用 previewCleanup/executeCleanup')) as Promise<CleanupReport>,
 
   volumeInfo: (path: string) =>
     isTauri
@@ -122,6 +155,7 @@ export const api = {
           model: 'gpt-4.1-mini',
           style: 'conservative',
           timeout_seconds: 30,
+          redact_username_paths: true,
           configured: false,
         }),
 
@@ -132,8 +166,19 @@ export const api = {
 
   testAdvisor: (settings: AdvisorSettingsInput) =>
     isTauri
-      ? invoke<void>('test_advisor', { settings })
-      : new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+      ? invoke<AdvisorConnectionTestResult>('test_advisor', { settings })
+      : Promise.resolve<AdvisorConnectionTestResult>({
+          transport_ok: true,
+          auth_ok: true,
+          endpoint_ok: true,
+          model_ok: true,
+          response_received: true,
+          structured_output_ok: true,
+          latency_ms: 20,
+          sanitized_error: null,
+          error_kind: null,
+          response_mode: 'structured_json',
+        }),
 
   listSteamGames: () =>
     isTauri
@@ -160,6 +205,7 @@ export const api = {
 async function mockScanResult(path: string): Promise<ScanResult> {
   const root = await mocks.scan(path);
   const summary = (node: Node) => ({
+    kind: node.is_dir ? 'directory' as const : 'file' as const,
     name: node.name,
     path: node.path,
     size: node.size,
@@ -171,6 +217,19 @@ async function mockScanResult(path: string): Promise<ScanResult> {
     related_application: node.scaffold_id,
     protected: false,
     protection_reason: null,
+    extension: node.is_dir ? null : node.path.split('.').slice(-1)[0] ?? null,
+    risk_assessment: {
+      level: 'unknown' as const,
+      source: 'unknown' as const,
+      reason: '尚无确定性证据',
+      confidence: 'low' as const,
+      analyzed_at: null,
+      evidence_hash: null,
+      stale: false,
+    },
+    cleanup_scope: 'specific_items' as const,
+    evidence_hash: null,
+    error: null,
   });
   const items = root.children.filter((child) => child.is_dir).map(summary).sort((a, b) => b.size - a.size);
   return {

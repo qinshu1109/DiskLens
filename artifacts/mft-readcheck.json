@@ -1,0 +1,30 @@
+{
+  "executable_transport": "real Tauri IPC via WebView2 CDP",
+  "scan_path": "F:\\",
+  "results": [
+    {
+      "run": 1,
+      "elapsed_ms": 9595,
+      "root_path": "F:\\",
+      "bytes": 11413886122,
+      "files": 211741,
+      "direct_entries": 66
+    },
+    {
+      "run": 2,
+      "elapsed_ms": 6770,
+      "root_path": "F:\\",
+      "bytes": 11413886122,
+      "files": 211741,
+      "direct_entries": 66
+    },
+    {
+      "run": 3,
+      "elapsed_ms": 6828,
+      "root_path": "F:\\",
+      "bytes": 11413886122,
+      "files": 211741,
+      "direct_entries": 66
+    }
+  ]
+}

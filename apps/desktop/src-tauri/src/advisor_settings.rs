@@ -3,7 +3,7 @@ use std::path::Path;
 use pinkbin_advisor::AdviceStyle;
 use serde::{Deserialize, Serialize};
 
-pub const CREDENTIAL_TARGET: &str = "Pinkbin/AI/OpenAICompatible";
+pub const CREDENTIAL_TARGET: &str = "DiskLens/AI/OpenAICompatible";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvisorSettings {
@@ -11,6 +11,7 @@ pub struct AdvisorSettings {
     pub model: String,
     pub style: AdviceStyle,
     pub timeout_seconds: u64,
+    pub redact_username_paths: bool,
     pub configured: bool,
 }
 
@@ -21,6 +22,8 @@ pub struct AdvisorSettingsInput {
     pub model: String,
     pub style: AdviceStyle,
     pub timeout_seconds: u64,
+    #[serde(default = "default_true")]
+    pub redact_username_paths: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +32,12 @@ struct StoredSettings {
     model: String,
     style: AdviceStyle,
     timeout_seconds: u64,
+    #[serde(default = "default_true")]
+    redact_username_paths: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StoredSettings {
@@ -37,7 +46,8 @@ impl Default for StoredSettings {
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4.1-mini".into(),
             style: AdviceStyle::Conservative,
-            timeout_seconds: 30,
+            timeout_seconds: 60,
+            redact_username_paths: true,
         }
     }
 }
@@ -124,6 +134,7 @@ pub fn load_settings(path: &Path, secrets: &impl SecretStore) -> anyhow::Result<
         model: stored.model,
         style: stored.style,
         timeout_seconds: stored.timeout_seconds,
+        redact_username_paths: stored.redact_username_paths,
         configured: secrets.read(CREDENTIAL_TARGET)?.is_some(),
     })
 }
@@ -139,6 +150,7 @@ pub fn save_settings(
         model: input.model.trim().to_string(),
         style: input.style,
         timeout_seconds: input.timeout_seconds,
+        redact_username_paths: input.redact_username_paths,
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -208,7 +220,35 @@ mod tests {
             model: "test-model".into(),
             style: AdviceStyle::Conservative,
             timeout_seconds: 12,
+            redact_username_paths: true,
         }
+    }
+
+    #[test]
+    fn default_timeout_allows_slow_structured_models() {
+        assert!(StoredSettings::default().timeout_seconds >= 60);
+    }
+
+    #[test]
+    fn legacy_pinkbin_credential_is_never_migrated_or_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("advisor.json");
+        let secrets = MemorySecrets::default();
+        secrets
+            .write("Pinkbin/AI/OpenAICompatible", "legacy-secret")
+            .unwrap();
+
+        let loaded = load_settings(&path, &secrets).unwrap();
+
+        assert_eq!(CREDENTIAL_TARGET, "DiskLens/AI/OpenAICompatible");
+        assert!(!loaded.configured);
+        assert_eq!(
+            secrets
+                .read("Pinkbin/AI/OpenAICompatible")
+                .unwrap()
+                .as_deref(),
+            Some("legacy-secret")
+        );
     }
 
     #[test]
@@ -239,6 +279,24 @@ mod tests {
         let loaded = load_settings(&path, &secrets).unwrap();
 
         assert!(loaded.configured);
+        assert_eq!(
+            secrets.read(CREDENTIAL_TARGET).unwrap().as_deref(),
+            Some("existing")
+        );
+    }
+
+    #[test]
+    fn settings_can_be_saved_more_than_once_on_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("advisor.json");
+        let secrets = MemorySecrets::default();
+        save_settings(&path, &secrets, input(Some("existing"))).unwrap();
+
+        let mut updated = input(None);
+        updated.model = "updated-model".into();
+        let saved = save_settings(&path, &secrets, updated).unwrap();
+
+        assert_eq!(saved.model, "updated-model");
         assert_eq!(
             secrets.read(CREDENTIAL_TARGET).unwrap().as_deref(),
             Some("existing")

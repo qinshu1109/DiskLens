@@ -13,8 +13,8 @@ members = [
 [workspace.package]
 edition    = "2021"
 license    = "MIT"
-repository = "https://github.com/cccyd2003-qwq/pinkbin"
-version    = "0.1.2"
+repository = "https://github.com/qinshu1109/DiskLens"
+version    = "0.1.3"
 
 [workspace.dependencies]
 serde              = { version = "1", features = ["derive"] }
